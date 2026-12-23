@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,7 +36,7 @@ func homeDir() (string, error) {
 	return dir, nil
 }
 
-func serve(parent context.Context, dir string, args []string) error {
+func serve(parent context.Context, dir string, args []string, background bool) (runErr error) {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
 	live := f.Bool("live", false, "启用真实飞书收发，默认离线演示")
 	file := f.String("config", "", "可选配置路径，默认 ~/.mazai/config.json")
@@ -49,13 +51,32 @@ func serve(parent context.Context, dir string, args []string) error {
 		return err
 	}
 	defer lock.Close()
+	mode := "demo"
+	if *live {
+		mode = "live"
+	}
+	log, err := startLog(dir, mode)
+	if err != nil {
+		return err
+	}
+	defer log.close()
+	log.event("service", "starting", "", "service")
+	defer func() {
+		state := "stopped"
+		if runErr != nil {
+			state = "failed"
+		}
+		log.event("service", state, "", "service")
+	}()
 	var ch bridge.Channel = bridge.Demo{Out: os.Stdout}
 	var active account
 	timeout := 24 * time.Hour
 	owner := "local"
 	if *live {
-		if err = terminal(); err != nil {
-			return err
+		if !background {
+			if err = terminal(); err != nil {
+				return err
+			}
 		}
 		cfg, t, err := readConfig(dir, *file)
 		if err != nil {
@@ -65,28 +86,30 @@ func serve(parent context.Context, dir string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if err = active.Bind(parent, dir, false, confirm(parent)); err != nil {
+		if background {
+			// An Agent invocation cannot create or replace the local binding.
+			bound, err := active.CheckBinding(dir)
+			if err != nil {
+				return err
+			}
+			if !bound {
+				return errors.New("请先在本机终端运行 mazai init 确认身份")
+			}
+		} else if err = active.Bind(parent, dir, false, confirm(parent)); err != nil {
 			return err
 		}
 		ch, owner, timeout = active, active.Owner(), t
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	h := bridge.New(ch, owner, !*live)
-	ready := make(chan struct{})
-	fatal := make(chan error, 2)
-	if sub, ok := ch.(bridge.Subscriber); ok {
-		go func() { fatal <- sub.Listen(ctx, func() { close(ready) }, h.Receive) }()
-	} else {
-		close(ready)
-	}
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-fatal:
+	fatal := make(chan error, 3)
+	h := newHub(ctx, ch, owner, !*live, confirmAsk, fatal)
+	h.Log = log.event
+	key, err := newResumeKey(dir)
+	if err != nil {
 		return err
-	case <-ready:
 	}
+	defer os.Remove(filepath.Join(dir, "resume.key"))
 	path := filepath.Join(dir, "bridge.sock")
 	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 {
 		if err = os.Remove(path); err != nil {
@@ -107,10 +130,31 @@ func serve(parent context.Context, dir string, args []string) error {
 			http.Error(w, "bad request", 400)
 			return
 		}
+		if req.Op == "stop" {
+			json.NewEncoder(w).Encode(bridge.Result{Status: "stopped"})
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			cancel()
+			return
+		}
 		if req.Op == "ask" && req.Timeout == 0 {
 			req.Timeout = timeout
 		}
+		if needsProof(req) && !hmac.Equal(req.Proof, proof(key, req)) {
+			json.NewEncoder(w).Encode(bridge.Error("RESUME_DENIED"))
+			log.event("resume", "RESUME_DENIED", "", req.Agent)
+			return
+		}
 		result := h.Do(r.Context(), req)
+		switch req.Op {
+		case "wait", "cancel", "revoke":
+			state := result.Status
+			if result.Code != "" {
+				state = result.Code
+			}
+			log.event(req.Op, state, result.ID, req.Agent)
+		}
 		json.NewEncoder(w).Encode(result)
 		if result.Code == "IDENTITY_UNVERIFIED" {
 			if f, ok := w.(http.Flusher); ok {
@@ -124,11 +168,52 @@ func serve(parent context.Context, dir string, args []string) error {
 	})}
 	defer srv.Close()
 	go func() { fatal <- srv.Serve(l) }()
-	if *live {
-		fmt.Printf("%s 已就绪，尚未授权任何会话。本机输入 allow 会话名 或 revoke 会话名，quit 退出。\n", ch.Name())
+	log.event("service", "ready", "", "service")
+	var lines <-chan string
+	if background {
+		fmt.Println("READY")
+		os.Stdout.Close()
 	} else {
-		fmt.Println("离线演示已就绪，不连接飞书。输入 reply req_... 回复内容 模拟回复，quit 退出。")
+		if *live {
+			fmt.Printf("%s 已就绪，无稳定会话 ID 时逐次确认。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
+		} else {
+			fmt.Println("离线演示已就绪，不连接飞书。输入 reply req_... 回复内容 模拟回复，quit 退出。")
+		}
+		lines = consoleLines(ctx)
 	}
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-fatal:
+			log.event("service", "listener_failed", "", "service")
+			return err
+		case now := <-ticker.C:
+			h.Prune(now)
+			if active != nil {
+				if err := active.Verify(ctx); err != nil {
+					log.event("identity", "IDENTITY_UNVERIFIED", "", "service")
+					return err
+				}
+			}
+		case line, ok := <-lines:
+			if !ok || line == "quit" {
+				return nil
+			}
+			parts := strings.SplitN(strings.TrimSpace(line), " ", 3)
+			switch {
+			case !*live && len(parts) == 3 && parts[0] == "reply":
+				h.Receive(bridge.Event{ID: bridge.NewID(), Chat: "local", Parent: parts[1], Sender: owner, Text: parts[2]})
+			default:
+				fmt.Println("命令无效")
+			}
+		}
+	}
+}
+
+func consoleLines(ctx context.Context) <-chan string {
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
@@ -141,35 +226,61 @@ func serve(parent context.Context, dir string, args []string) error {
 			}
 		}
 	}()
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-fatal:
-			return err
-		case now := <-ticker.C:
-			h.Prune(now)
-			if active != nil {
-				if err := active.Verify(ctx); err != nil {
-					return err
+	return lines
+}
+
+// Send-only clients never need the event subscription. All approved sessions
+// share one listener that must be ready before the first question is sent.
+func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, prompt bridge.ApproveAsk, fatal chan<- error) *bridge.Hub {
+	type subscription struct {
+		ready, failed chan struct{}
+	}
+	var mu sync.Mutex
+	var active *subscription
+	var h *bridge.Hub
+	approve := func(request context.Context, session, project string) *bridge.Result {
+		if problem := prompt(request, session, project); problem != nil {
+			return problem
+		}
+		if request.Err() != nil {
+			return bridge.Error("INTERRUPTED")
+		}
+		mu.Lock()
+		if active == nil {
+			active = &subscription{make(chan struct{}), make(chan struct{})}
+			go func(s *subscription) {
+				err := ch.(bridge.Subscriber).Listen(ctx, func() { close(s.ready) }, h.Receive)
+				select {
+				case <-s.ready:
+					// Losing a running subscriber invalidates outstanding asks.
+					if ctx.Err() == nil {
+						fatal <- err
+					}
+				default:
+					// No question has been sent. Keep send usable and allow a
+					// future, explicitly approved ask to try subscribing again.
+					mu.Lock()
+					active = nil
+					close(s.failed)
+					mu.Unlock()
 				}
-			}
-		case line, ok := <-lines:
-			if !ok || line == "quit" {
-				return nil
-			}
-			parts := strings.SplitN(strings.TrimSpace(line), " ", 3)
-			switch {
-			case !*live && len(parts) == 3 && parts[0] == "reply":
-				h.Receive(bridge.Event{ID: bridge.NewID(), Chat: "local", Parent: parts[1], Sender: owner, Text: parts[2]})
-			case *live && len(parts) == 2 && parts[1] != "default" && bridge.SessionName.MatchString(parts[1]) && (parts[0] == "allow" || parts[0] == "revoke"):
-				h.Authorize(parts[1], parts[0] == "allow")
-				fmt.Println(parts[0], parts[1])
-			default:
-				fmt.Println("命令无效")
-			}
+			}(active)
+		}
+		sub := active
+		mu.Unlock()
+		select {
+		case <-sub.failed:
+			return bridge.Error("SUBSCRIPTION_FAILED")
+		case <-sub.ready:
+			return nil
+		case <-ctx.Done():
+			return bridge.Error("SUBSCRIPTION_FAILED")
+		case <-request.Done():
+			return bridge.Error("INTERRUPTED")
+		case <-time.After(32 * time.Second):
+			return bridge.Error("SUBSCRIPTION_FAILED")
 		}
 	}
+	h = bridge.New(ch, owner, demo, approve)
+	return h
 }

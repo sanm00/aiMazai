@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+func accepted(context.Context, string, string) *Result { return nil }
+
 func ask(t *testing.T, h *Hub, s string) string {
 	t.Helper()
 	r := h.Do(context.Background(), Request{Session: s, Op: "ask", Text: "question", Timeout: time.Hour})
@@ -18,12 +20,10 @@ func ask(t *testing.T, h *Hub, s string) string {
 }
 func TestIsolationAndDuplicate(t *testing.T) {
 	ctx := context.Background()
-	h := New(Demo{io.Discard}, "owner", false)
-	if h.Do(ctx, Request{Session: "one", Op: "ask"}).Code != "SESSION_NOT_ALLOWED" {
+	h := New(Demo{io.Discard}, "owner", false, accepted)
+	if h.Do(ctx, Request{Session: "one", Op: "wait"}).Code != "SESSION_NOT_ALLOWED" {
 		t.Fatal("no auth")
 	}
-	h.Authorize("one", true)
-	h.Authorize("two", true)
 	a, b := ask(t, h, "one"), ask(t, h, "two")
 	wait := Request{Op: "wait", ID: a, Session: "one"}
 	wrong := wait
@@ -49,14 +49,13 @@ func TestIsolationAndDuplicate(t *testing.T) {
 	if r := h.Do(ctx, Request{Op: "wait", Session: "two", ID: b}); r.Status != "waiting" {
 		t.Fatal(r)
 	}
-	h.Authorize("two", false)
-	h.Authorize("two", true)
-	if r := h.Do(ctx, Request{Op: "wait", Session: "two", ID: b}); r.Status != "cancelled" {
+	h.Do(ctx, Request{Op: "revoke", Session: "two"})
+	if r := h.Do(ctx, Request{Op: "wait", Session: "two", ID: b}); r.Code != "SESSION_NOT_ALLOWED" {
 		t.Fatal(r)
 	}
 }
 func TestTimeoutAndLocalTakeover(t *testing.T) {
-	h := New(Demo{io.Discard}, "me", true)
+	h := New(Demo{io.Discard}, "me", true, nil)
 	ctx := context.Background()
 	id := ask(t, h, "a")
 	w := Request{Op: "wait", ID: id, Session: "a", Wait: time.Millisecond}
@@ -70,8 +69,11 @@ func TestTimeoutAndLocalTakeover(t *testing.T) {
 	}
 	w.ID = ask(t, h, "a")
 	next := ask(t, h, "a")
-	if h.Do(ctx, w).Status != "cancelled" {
-		t.Fatal("previous request survived")
+	if h.Do(ctx, w).Status != "waiting" {
+		t.Fatal("new ask displaced a live request")
+	}
+	if r := h.Do(ctx, Request{Op: "cancel", Session: "a"}); r.Code != "REQUEST_ID_REQUIRED" {
+		t.Fatal(r)
 	}
 	w.ID = next
 	h.Prune(time.Now().Add(time.Hour))
@@ -81,7 +83,7 @@ func TestTimeoutAndLocalTakeover(t *testing.T) {
 	}
 }
 func TestOnlyOneWaiterConsumes(t *testing.T) {
-	h := New(Demo{io.Discard}, "user", true)
+	h := New(Demo{io.Discard}, "user", true, nil)
 	id := ask(t, h, "a")
 	var wg sync.WaitGroup
 	results := make(chan string, 12)
@@ -107,7 +109,7 @@ func TestOnlyOneWaiterConsumes(t *testing.T) {
 type pushOnly struct{ Channel }
 
 func TestPushOnly(t *testing.T) {
-	h := New(pushOnly{Demo{io.Discard}}, "user", true)
+	h := New(pushOnly{Demo{io.Discard}}, "user", true, nil)
 	if r := h.Do(context.Background(), Request{Op: "ask", Session: "a", Text: "hi", Timeout: time.Hour}); r.Code != "ASK_UNSUPPORTED" {
 		t.Fatal(r)
 	}
@@ -125,8 +127,7 @@ func (s slowChannel) Send(ctx context.Context, t Target, text, id string) (Recei
 }
 func TestRevokeWhileSending(t *testing.T) {
 	ch := slowChannel{Demo{io.Discard}, make(chan struct{})}
-	h := New(ch, "owner", false)
-	h.Authorize("one", true)
+	h := New(ch, "owner", false, accepted)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	done := make(chan *Result, 1)
@@ -136,7 +137,7 @@ func TestRevokeWhileSending(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("send never started")
 	}
-	h.Authorize("one", false)
+	h.Do(ctx, Request{Op: "revoke", Session: "one"})
 	select {
 	case r := <-done:
 		if r.Status != "cancelled" {
@@ -163,8 +164,7 @@ func (g gatedReply) Verify(ctx context.Context) error {
 }
 func TestCancelDuringIdentityCheck(t *testing.T) {
 	ch := gatedReply{Demo{io.Discard}, make(chan struct{}), make(chan struct{})}
-	h := New(ch, "owner", false)
-	h.Authorize("one", true)
+	h := New(ch, "owner", false, accepted)
 	id := ask(t, h, "one")
 	h.Receive(Event{"1", "local", id, "owner", "late reply"})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -180,5 +180,231 @@ func TestCancelDuringIdentityCheck(t *testing.T) {
 	close(ch.release)
 	if r := <-done; r.Status != "cancelled" || r.Content != "" {
 		t.Fatal(r)
+	}
+}
+
+func TestGraceDoesNotExtendOnPollOrReply(t *testing.T) {
+	h := New(Demo{io.Discard}, "me", true, nil)
+	ctx := context.Background()
+	id := ask(t, h, "a")
+	check := Request{Op: "wait", Session: "a", ID: id}
+	h.mu.Lock()
+	p := h.requests[id]
+	deadline := p.reconnectBy
+	h.mu.Unlock()
+	if deadline.IsZero() || h.Do(ctx, check).Status != "waiting" {
+		t.Fatal("missing handoff")
+	}
+	h.Receive(Event{"1", "local", id, "me", "buffered"})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p.reconnectBy != deadline || p.state != "replied" {
+		t.Fatal("poll or reply changed the grace period")
+	}
+	p.expire(deadline)
+	if p.state != "cancelled" || p.reply != "" || p.timer != nil {
+		t.Fatal("buffered content survived disconnect")
+	}
+}
+
+func TestWaitConnectionOwnership(t *testing.T) {
+	h := New(Demo{io.Discard}, "me", true, nil)
+	id := ask(t, h, "a")
+	w := Request{Op: "wait", Session: "a", ID: id, Wait: time.Minute}
+	start := func() (context.CancelFunc, <-chan *Result) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan *Result, 1)
+		go func() { done <- h.Do(ctx, w) }()
+		return cancel, done
+	}
+	first, a := start()
+	second, b := start()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.mu.Lock()
+		attached := h.requests[id].waiters == 2
+		h.mu.Unlock()
+		if attached {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiters did not connect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	first()
+	if r := <-a; r.Code != "INTERRUPTED" {
+		t.Fatal(r)
+	}
+	// An old timer firing after reconnect cannot cancel the other waiter.
+	h.Prune(time.Now().Add(2 * reconnectGrace))
+	second()
+	if r := <-b; r.Code != "INTERRUPTED" {
+		t.Fatal(r)
+	}
+	h.mu.Lock()
+	p := h.requests[id]
+	grace := p.reconnectBy
+	h.mu.Unlock()
+	if grace.IsZero() {
+		t.Fatal("missing grace after last disconnect")
+	}
+	h.Prune(grace)
+	h.Receive(Event{"1", "local", id, "me", "too late"})
+	if r := h.Do(context.Background(), w); r.Status != "cancelled" || r.Content != "" {
+		t.Fatal(r)
+	}
+}
+
+func TestNewAskUnaffectedByOldGrace(t *testing.T) {
+	h := New(Demo{io.Discard}, "me", true, nil)
+	old := ask(t, h, "a")
+	h.Do(context.Background(), Request{Op: "cancel", Session: "a", ID: old})
+	next := ask(t, h, "a")
+	h.mu.Lock()
+	stale := h.requests[old]
+	stale.expire(time.Now().Add(time.Minute))
+	oldCleared := stale.timer == nil && stale.state == "cancelled"
+	h.mu.Unlock()
+	if !oldCleared {
+		t.Fatal("cancelled request still active")
+	}
+	h.Receive(Event{"2", "local", next, "me", "new"})
+	r := h.Do(context.Background(), Request{Op: "wait", Session: "a", ID: next, Wait: time.Minute})
+	if r.Status != "replied" || r.Content != "new" {
+		t.Fatal(r)
+	}
+}
+
+func TestAnonymousAndNamedGrants(t *testing.T) {
+	prompts := 0
+	h := New(Demo{io.Discard}, "me", false, func(context.Context, string, string) *Result { prompts++; return nil })
+	do := func(agent, session, op, id string) *Result {
+		return h.Do(context.Background(), Request{Op: op, Agent: agent, Session: session, ID: id, Text: "question", Timeout: time.Hour})
+	}
+	one := do("cursor", "", "ask", "")
+	two := do("cursor", "", "ask", "")
+	if prompts != 2 || one.Status != "waiting" || two.Status != "waiting" || one.ID == two.ID || *do("cursor", "", "status", "").Authorized {
+		t.Fatal("anonymous approval reused")
+	}
+	if do("cursor", "", "cancel", "").Code != "REQUEST_ID_REQUIRED" || do("cursor", "", "revoke", "").Code != "SESSION_REQUIRED" {
+		t.Fatal("unscoped operation allowed")
+	}
+	if do("other", "", "cancel", two.ID).Code != "UNKNOWN_REQUEST" {
+		t.Fatal("cross-agent cancel")
+	}
+	if do("cursor", "", "cancel", one.ID).Status != "cancelled" {
+		t.Fatal("cancel failed")
+	}
+	h.Receive(Event{"e", "local", two.ID, "me", "ok"})
+	if do("cursor", "", "wait", two.ID).Content != "ok" {
+		t.Fatal("other ask cancelled")
+	}
+
+	a := do("agent-a", "same", "ask", "")
+	b := do("agent-b", "same", "ask", "")
+	c := do("agent-a", "same", "ask", "")
+	if prompts != 4 || do("agent-a", "same", "cancel", "").Code != "REQUEST_ID_REQUIRED" {
+		t.Fatal("wrong named grant or fan-out")
+	}
+	if do("agent-b", "same", "wait", a.ID).Code != "UNKNOWN_REQUEST" {
+		t.Fatal("leaked result")
+	}
+	if do("agent-a", "same", "cancel", c.ID).Status != "cancelled" || do("agent-a", "same", "wait", a.ID).Status != "waiting" {
+		t.Fatal("other ask cancelled")
+	}
+	do("agent-a", "same", "revoke", "")
+	if *do("agent-a", "same", "status", "").Authorized || !*do("agent-b", "same", "status", "").Authorized || do("agent-b", "same", "wait", b.ID).Status != "waiting" {
+		t.Fatal("revoked other agent")
+	}
+}
+
+type parallelChannel struct {
+	Demo
+	started chan string
+	release chan struct{}
+}
+
+func (c parallelChannel) Send(ctx context.Context, _ Target, text, id string) (Receipt, *Result) {
+	c.started <- id
+	select {
+	case <-ctx.Done():
+		return Receipt{}, Error("INTERRUPTED")
+	case <-c.release:
+		return Receipt{ID: id, Chat: "local"}, nil
+	}
+}
+func TestConcurrentAnonymousEarlyReplies(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ch := parallelChannel{Demo{io.Discard}, make(chan string, 2), make(chan struct{})}
+	h := New(ch, "me", false, accepted)
+	results := make(chan *Result, 2)
+	for range 2 {
+		go func() { results <- h.Do(ctx, Request{Op: "ask", Timeout: time.Minute, Text: "test"}) }()
+	}
+	for range 2 {
+		select {
+		case id := <-ch.started:
+			h.Receive(Event{NewID(), "local", id, "me", "reply-" + id})
+		case <-ctx.Done():
+			t.Fatal("one ask blocked a second ask")
+		}
+	}
+	close(ch.release)
+	for range 2 {
+		r := <-results
+		w := h.Do(ctx, Request{Op: "wait", ID: r.ID})
+		if r.Status != "waiting" || w.Content != "reply-"+r.ID {
+			t.Fatal(r, w)
+		}
+	}
+}
+
+type targetRecorder struct {
+	Demo
+	targets []Target
+}
+
+func (c *targetRecorder) Send(_ context.Context, target Target, _ string, id string) (Receipt, *Result) {
+	c.targets = append(c.targets, target)
+	return Receipt{ID: id, Chat: "local"}, nil
+}
+
+func TestAskOwnerOnlyBeforeAndAfterApproval(t *testing.T) {
+	calls := 0
+	ch := &targetRecorder{}
+	h := New(ch, "owner", false, func(context.Context, string, string) *Result { calls++; return nil })
+	ctx := context.Background()
+	q := Request{Op: "ask", Agent: "codex", Session: "review", Text: "question", Timeout: time.Hour}
+	checkRejected := func(expected int) {
+		t.Helper()
+		for _, target := range []Target{{Name: "Sam"}, {Name: "sam@example.com"}, {Department: "sales"}, {Name: "me", Department: "sales"}} {
+			attempt := q
+			attempt.To, attempt.Department = target.Name, target.Department
+			if r := h.Do(ctx, attempt); r.Code != "ASK_SELF_ONLY" || r.ID != "" {
+				t.Fatalf("unexpected result for %v: %+v", target, r)
+			}
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if calls != expected || len(ch.targets) != expected || len(h.requests) != expected {
+			t.Fatalf("prompts=%d sends=%d requests=%d", calls, len(ch.targets), len(h.requests))
+		}
+	}
+	checkRejected(0)
+	allowed := h.Do(ctx, q)
+	if allowed.Status != "waiting" || len(ch.targets) != 1 || ch.targets[0] != (Target{Name: "me"}) {
+		t.Fatal(allowed, ch.targets)
+	}
+	checkRejected(1)
+	h.Receive(Event{"r", "local", allowed.ID, "owner", "ok"})
+	if result := h.Do(ctx, Request{Op: "wait", Agent: q.Agent, Session: q.Session, ID: allowed.ID}); result.Content != "ok" {
+		t.Fatal(result)
+	}
+	q.Op, q.To = "send", "Sam"
+	if result := h.Do(ctx, q); result.Status != "sent" || len(ch.targets) != 2 || ch.targets[1].Name != "Sam" || result.ID != "" {
+		t.Fatal(result, ch.targets)
 	}
 }

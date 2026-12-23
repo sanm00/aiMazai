@@ -5,6 +5,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -131,6 +133,9 @@ func (c *Client) Send(parent context.Context, t bridge.Target, text, key string)
 		Message string `json:"message_id"`
 		Chat    string `json:"chat_id"`
 	}
+	// Keep the local request handle out of the IM process and network.
+	digest := sha256.Sum256([]byte("feishu:" + key))
+	key = hex.EncodeToString(digest[:16])
 	if !c.run(ctx, &result, body, "im", "+messages-send", "--as", "bot", "--user-id", id, "--msg-type", "text", "--content", "-", "--idempotency-key", key, "--format", "json") || !strings.HasPrefix(result.Message, "om_") || !strings.HasPrefix(result.Chat, "oc_") {
 		return receipt, bridge.Error("SEND_UNCONFIRMED")
 	}

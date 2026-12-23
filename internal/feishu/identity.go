@@ -140,7 +140,7 @@ func (c *Client) Doctor(ctx context.Context, dir string) error {
 	if ok {
 		fmt.Println("本机绑定与当前身份一致")
 	} else {
-		fmt.Println("尚未绑定，首次启动 mazai serve --live 时确认即可")
+		fmt.Println("尚未绑定，请在本机运行 mazai init")
 	}
 	checks := []struct {
 		label, role string

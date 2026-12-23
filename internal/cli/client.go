@@ -7,6 +7,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	"mazai/internal/bridge"
@@ -14,8 +17,22 @@ import (
 
 func call(parent context.Context, path string, r bridge.Request) (bridge.Result, error) {
 	var res bridge.Result
-	ctx, cancel := context.WithTimeout(parent, r.Wait+35*time.Second)
+	limit := r.Wait + 35*time.Second
+	if r.Op == "ask" {
+		limit = 135 * time.Second // local dialog + subscription + send
+	}
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
+	if needsProof(r) {
+		key, err := readResumeKey(filepath.Dir(path))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return res, errors.New("未找到本地接续凭证，请检查服务是否运行或已经重启")
+			}
+			return res, err
+		}
+		r.Proof = proof(key, r)
+	}
 	b, _ := json.Marshal(r)
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://local/", bytes.NewReader(b))
 	if err != nil {
@@ -27,7 +44,13 @@ func call(parent context.Context, path string, r bridge.Request) (bridge.Result,
 	}}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return res, errors.New("本地服务不可用或请求中断，请检查 mazai serve；发送结果不明时请先核实，勿直接重发")
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			return res, errOffline
+		}
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			return res, errors.New("无法访问本机 Mazai 套接字，请检查宿主沙箱权限")
+		}
+		return res, errors.New("本地服务不可用或请求中断，请先核实发送结果，勿直接重发")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&res) != nil {

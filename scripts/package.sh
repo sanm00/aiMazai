@@ -15,7 +15,7 @@ for arch in arm64 amd64; do
   mkdir "$stage/$name"
   CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" "${GO:-go}" build \
     -trimpath -buildvcs=false -ldflags "-X main.version=$version" -o "$stage/$name/mazai" .
-  for file in LICENSE README.md README.en.md SECURITY.md CHANGELOG.md CONTRIBUTING.md \
+  for file in LICENSE go.mod README.md README.en.md SECURITY.md CHANGELOG.md CONTRIBUTING.md \
       docs/usage.md docs/development.md examples/config.example.json examples/hooks.example.json \
       skills/mazai/SKILL.md skills/mazai/agents/openai.yaml; do
     mkdir -p "$stage/$name/$(dirname "$file")"

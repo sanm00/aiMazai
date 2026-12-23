@@ -1,0 +1,49 @@
+name: Publish macOS release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Read release notes for the exact tag
+        run: |
+          awk -v version="$VERSION" '
+            /^## / { include = ($2 == version); next }
+            include { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
+      - name: Test and cross-compile both macOS packages
+        run: |
+          make fmt-check vet test
+          make dist VERSION="$VERSION"
+          cd dist
+          sha256sum -c "mazai-$VERSION-SHA256SUMS"
+      - name: Publish packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Mazai $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            "dist/mazai-$VERSION-darwin-arm64.tar.gz" \
+            "dist/mazai-$VERSION-darwin-amd64.tar.gz" \
+            "dist/mazai-$VERSION-SHA256SUMS"

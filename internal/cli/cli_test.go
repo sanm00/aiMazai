@@ -9,7 +9,8 @@ import (
 )
 
 func TestParse(t *testing.T) {
-	t.Setenv("MAZAI_SESSION", "one")
+	t.Setenv("MAZAI_SESSION", "shared")
+	t.Setenv("CODEX_THREAD_ID", "one")
 	r, err := parse([]string{"ask", "--wait", "0", "--stdin"}, strings.NewReader("please\ncontinue"))
 	if err != nil || r.Wait != 0 || r.Timeout != 0 || r.Text != "please\ncontinue" || r.Session != "one" {
 		t.Fatal(r, err)
@@ -56,5 +57,49 @@ func TestOptionalConfig(t *testing.T) {
 	cfg, d, err = readConfig(dir, "")
 	if err != nil || cfg.Default != "feishu" || d != 3*time.Hour {
 		t.Fatal(cfg, d, err)
+	}
+}
+
+func TestWaitDefaultAndSegments(t *testing.T) {
+	for _, args := range [][]string{{"ask", "hi"}, {"wait", "req_123"}} {
+		r, err := parse(args, strings.NewReader(""))
+		if err != nil || r.Wait != 24*time.Hour {
+			t.Fatal(r, err)
+		}
+		r, err = parse([]string{args[0], "--wait", "2s", args[1]}, strings.NewReader(""))
+		if err != nil || r.Wait != 2*time.Second {
+			t.Fatal(r, err)
+		}
+	}
+}
+
+func TestAutomaticAgent(t *testing.T) {
+	t.Setenv("MAZAI_SESSION", "shared")
+	t.Setenv("CODEX_THREAD_ID", "")
+	r, err := parse([]string{"ask", "hi"}, strings.NewReader(""))
+	if err != nil || r.Agent != "unknown" || r.Session != "default" {
+		t.Fatal(r, err)
+	}
+	t.Setenv("CODEX_THREAD_ID", "stable")
+	r, err = parse([]string{"ask", "--agent", "Cursor", "hi"}, strings.NewReader(""))
+	if err != nil || r.Agent != "cursor" || r.Session != "default" {
+		t.Fatal(r, err)
+	}
+	if _, err = parse([]string{"send", "--agent", "a\nb", "--to", "me", "hi"}, strings.NewReader("")); err == nil {
+		t.Fatal("log injection")
+	}
+}
+
+func TestAskRejectsRecipientOptions(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--to", "Sam"}, {"--to=other@example.com"}, {"--department", "sales"},
+		{"--to", "me"}, {"--to="}, {"--department="}, {"--to", "Sam", "--to="},
+	} {
+		args := append([]string{"ask", "--agent", "codex", "--stdin"}, flags...)
+		input := strings.NewReader("private question")
+		_, err := parse(args, input)
+		if err == nil || !strings.Contains(err.Error(), "ASK_SELF_ONLY") || input.Len() != len("private question") {
+			t.Fatalf("flags %q: err=%v, unread=%d", flags, err, input.Len())
+		}
 	}
 }

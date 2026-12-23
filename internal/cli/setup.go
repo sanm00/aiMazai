@@ -19,6 +19,7 @@ import (
 type account interface {
 	bridge.Channel
 	Owner() string
+	CheckBinding(string) (bool, error)
 	bridge.IdentityVerifier
 	Bind(context.Context, string, bool, func(string) bool) error
 	Doctor(context.Context, string) error
@@ -63,9 +64,16 @@ func readConfig(dir, file string) (config, time.Duration, error) {
 	return cfg, t, nil
 }
 
+func (cfg config) channel() string {
+	if cfg.Default == "" {
+		return "feishu"
+	}
+	return cfg.Default
+}
+
 func discover(ctx context.Context, cfg config) (account, error) {
-	switch cfg.Default {
-	case "", "feishu":
+	switch cfg.channel() {
+	case "feishu":
 		return feishu.Discover(ctx)
 	default:
 		return nil, errors.New("未支持指定的 IM 渠道")
@@ -79,7 +87,7 @@ func lockService(dir string) (*os.File, error) {
 	}
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		lock.Close()
-		return nil, errors.New("已有服务在运行，请先在服务终端输入 quit")
+		return nil, errors.New("已有服务在运行，请先运行 mazai stop 或在前台终端输入 quit")
 	}
 	return lock, nil
 }
@@ -135,6 +143,6 @@ func setup(ctx context.Context, dir, op string) error {
 	if err = ch.Doctor(ctx, dir); err != nil {
 		return err
 	}
-	fmt.Println("本机身份已绑定。运行 mazai serve --live 启动服务，按需将 skills/mazai 安装到 Agent 的 Skill 目录。")
+	fmt.Println("本机身份已绑定。send 和 ask 会按需启动服务，有稳定会话 ID 时首次 ask 需确认，无 ID 时逐次确认。")
 	return nil
 }

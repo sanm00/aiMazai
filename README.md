@@ -14,8 +14,9 @@ Mazai 让本地 Agent 把工作结果发到飞书，也能把你在手机上的�
 | 你对 Agent 说 | Mazai 做什么 |
 | --- | --- |
 | 把这次 PR 审查结果发给张三 | `send` 查询收件人并发送，遇到重名先让你选择 |
-| 修完通过飞书问我下一步 | `ask` 只向你本人提问，`wait` 获取你对原消息的引用回复 |
-| 我回到电脑前了 | `cancel` 取消等待。可为 Codex 配置本地接管 Hook |
+| 做完让马仔告诉我 | Skill 默认用 `ask` 通知本人，等待你在飞书引用原消息回复 |
+| 只通知我，不用等回复 | `send --to me` 单向发送后结束 |
+| 我回到电脑前了 | `cancel` 取消等待。默认由 CLI 和 Skill 处理接管，无需 Hook |
 
 当前支持 macOS 和飞书企业内单聊纯文本。Agent 需要保持运行并能调用命令。Mazai 不创建会话、不唤醒已退出的 Agent，也不执行收到的文本。
 
@@ -49,16 +50,31 @@ reply req_... 继续修复
 {"demo":true,"status":"replied","request_id":"req_...","content":"继续修复"}
 ```
 
-如果两分钟已过，在终端 B 用 `./mazai wait --via demo req_...` 取回回复，无需重发。在终端 A 输入 `quit` 退出。
+如果两分钟后终端 B 返回 `waiting`，请在 30 秒内用 `./mazai wait --via demo req_...` 接续，无需重发。在终端 A 输入 `quit` 退出。
 
 ## 接入飞书
 
-1. 本机安装并登录 lark-cli。准备好机器人单聊收发权限和消息订阅。运行 `./mazai doctor` 检查身份与命令预检结果。
-2. 退出演示，在自己的终端运行 `./mazai serve --live`。首次使用时核对当前应用与账号，输入 `yes` 确认。无需手填凭据、用户 ID 或配置文件。
-3. 将 `mazai` 放入 Agent 能找到的 PATH。在原会话内运行 `mazai session`，在服务终端输入 `allow 会话名`。授权只持续到撤销或服务退出。
-4. 按需安装 [Skill 和本地接管 Hook](docs/usage.md#agent-与本地接管)。想结束授权时，在服务终端输入 `revoke 会话名`。
+1. 退出演示或旧版前台服务（输入 `quit`）。本机安装并登录 lark-cli，准备机器人单聊和消息订阅权限。
+2. 运行 `make install`，确保 Agent 能找到 `mazai`。首次在本机终端运行 `mazai init`，核对应用与本人账号后输入 `yes`。已有绑定可跳过初始化。
+3. 将 [Skill](docs/usage.md#agent-与本地接管) 复制到 Agent 的技能目录。之后直接告诉 Agent “把审查结果发给张三”或“做完让马仔告诉我”。
 
-**授权前请阅读[安全边界](SECURITY.md)**。获授权的会话可以向同事外发正文。同一 macOS 账号中的其他进程可能冒用会话名。高风险操作仍须由 Agent 宿主执行权限检查和本地审批。
+`send` 和 `ask` 按需启动后台服务。**单向发送无需会话授权**。`ask` 只发给绑定的本人，不接受收件人或部门参数。给他人发消息请用 `send`。Codex 自动提供会话 ID，首次 `ask` 在 Mac 弹窗确认。没有稳定 ID 的 Agent 也能直接使用，每次提问单独确认。拒绝或 60 秒未确认都不会发送。无需配置 `MAZAI_SESSION`。
+
+默认情况下，CLI 持续等待回复。Ctrl+C 会尝试立即取消。CLI 意外断线或分段等待结束后，有 30 秒可用原编号接续。Skill 收到本地新指令时会先取消等待。若宿主仍让 CLI 运行且暂未把新指令交给 Agent，可选用 [Hook](examples/hooks.example.json) 及时接管。
+
+同一会话可以同时等待多个问题。每次提问都有独立编号，用 `mazai wait req_...` 接续，用 `mazai cancel req_...` 取消指定请求。使用 `--agent` 时，后续命令沿用相同名称。用 `mazai status` 查看授权，`mazai revoke` 撤销稳定会话的授权。`mazai stop` 退出服务并清空所有授权。只有账号绑定会保留。
+
+**[安全边界](SECURITY.md)** 绑定后，同一 macOS 用户下能调用 Mazai 的进程都可发送正文，也可能冒用会话名。请保留宿主对敏感操作的审批。
+
+## 查看服务日志
+
+```sh
+mazai logs           # 最近 50 行
+mazai logs -n 100    # 最近 100 行
+mazai logs -f        # 持续跟踪
+```
+
+日志包含发起请求的 Agent、操作、结果与短编号。Codex 自动识别，其他宿主可在子命令后加 `--agent cursor` 等名称。未识别时显示 `unknown`。日志不记录消息正文、收件人、完整请求编号或凭据。详见[使用手册](docs/usage.md#服务日志)。
 
 ## 开发
 

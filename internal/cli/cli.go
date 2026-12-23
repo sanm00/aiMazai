@@ -20,23 +20,34 @@ const usage = `AI 马仔 · mazai
   mazai --version                            查看构建版本
   mazai init                                 本机确认或重新绑定当前身份
   mazai doctor                               检查登录及渠道预检，不投递消息
-  mazai serve [--live] [--config FILE]         默认离线演示
+  mazai serve [--live] [--config FILE]       前台模式，默认离线演示
+  mazai logs [-n 50] [-f]                    查看服务日志，-f 持续跟踪
+  mazai status                               查看服务与当前会话授权
+  mazai revoke                               撤销当前会话 ask 授权
+  mazai stop                                 停止服务并清空所有会话授权
   mazai send --to 姓名 [--department 部门] "正文"
-  mazai ask [--timeout 24h] [--wait 30s] "问题"
-  mazai wait [--wait 30s] req_...
-  mazai cancel [req_...]                     省略 ID 则取消本会话等待
-  mazai cancel --hook                        从 Codex Hook 读取会话名
+  mazai ask [--timeout 24h] [--wait 时长] "问题"  仅限绑定的本人，不指定收件人
+  mazai wait [--wait 时长] req_...
+  mazai cancel [req_...]                     无稳定会话或有多个等待时必须指定 ID
+  mazai cancel --hook                        可选的 Codex 本地接管增强
   mazai session                              查看当前会话名
 
-客户端支持 --session 会话名、--via 渠道。正文可用 --stdin 传入。
-会话名默认读取 MAZAI_SESSION 或 CODEX_THREAD_ID，演示可省略。
+初始化后 send、ask 按需启动后台服务。稳定会话首次 ask 弹窗，无会话 ID 时每次单独确认。
+默认持续等待到回复、取消或请求过期。分段等待结束或意外断线后，请在 30 秒内用 wait 接续。
+客户端支持 --agent 名称、--session 会话名、--via 渠道。正文可用 --stdin 传入。
+无需设置环境变量。自动识别 CODEX_THREAD_ID，无稳定标识时按请求隔离。
 `
 
+func agentName() string {
+	if session() != "default" {
+		return "codex"
+	}
+	return "unknown"
+}
+
 func session() string {
-	for _, key := range []string{"MAZAI_SESSION", "CODEX_THREAD_ID"} {
-		if v := os.Getenv(key); v != "" {
-			return v
-		}
+	if id := os.Getenv("CODEX_THREAD_ID"); bridge.SessionName.MatchString(id) {
+		return id
 	}
 	return "default"
 }
@@ -44,37 +55,55 @@ func session() string {
 func parse(args []string, input io.Reader) (bridge.Request, error) {
 	r := bridge.Request{Op: args[0]}
 	f := flag.NewFlagSet(r.Op, flag.ContinueOnError)
-	f.StringVar(&r.Session, "session", session(), "本地会话名")
+	f.StringVar(&r.Agent, "agent", agentName(), "Agent 名称，例如 codex、claude-code 或 cursor")
+	f.StringVar(&r.Session, "session", "", "本地会话名")
 	f.StringVar(&r.Via, "via", "", "渠道名称")
 	stdin := false
 	if r.Op == "ask" || r.Op == "send" {
 		f.BoolVar(&stdin, "stdin", false, "从标准输入读取正文")
-	}
-	if r.Op == "send" {
-		f.StringVar(&r.To, "to", "", "接收人姓名、企业邮箱或 me")
-		f.StringVar(&r.Department, "department", "", "部门关键词")
+		f.StringVar(&r.To, "to", "", "仅 send 支持，接收人姓名、企业邮箱或 me")
+		f.StringVar(&r.Department, "department", "", "仅 send 支持，部门关键词")
 	}
 	if r.Op == "ask" {
 		f.DurationVar(&r.Timeout, "timeout", 0, "覆盖服务端有效期，最长 24h")
 	}
 	if r.Op == "ask" || r.Op == "wait" {
-		f.DurationVar(&r.Wait, "wait", 30*time.Second, "本次等待时长，0 表示立即返回")
+		f.DurationVar(&r.Wait, "wait", 24*time.Hour, "默认等到请求结束。0 立即返回，须在 30 秒内用 wait 接续")
 	}
 	if err := f.Parse(args[1:]); err != nil {
 		return r, err
 	}
 	bad := errors.New("命令参数错误，详见 mazai --help")
+	r.Agent = strings.ToLower(r.Agent)
+	if !bridge.AgentName.MatchString(r.Agent) {
+		return r, errors.New("Agent 名称必须以英文字母开头，仅支持字母、数字、短横线和下划线，最长 32 字符")
+	}
+	if r.Session == "" {
+		r.Session = "default"
+		if r.Agent == "codex" {
+			r.Session = session()
+		}
+	}
+	if r.Op == "send" {
+		r.Session = "default"
+	}
 	if !bridge.SessionName.MatchString(r.Session) || r.Wait < 0 || r.Wait > 24*time.Hour {
 		return r, bad
 	}
 	if r.Op == "ask" {
-		supplied := false
+		var timeoutSet, recipientSet bool
 		f.Visit(func(fl *flag.Flag) {
-			if fl.Name == "timeout" {
-				supplied = true
+			switch fl.Name {
+			case "timeout":
+				timeoutSet = true
+			case "to", "department":
+				recipientSet = true
 			}
 		})
-		if supplied && (r.Timeout <= 0 || r.Timeout > 24*time.Hour) {
+		if recipientSet {
+			return r, errors.New(bridge.AskSelfOnly + "：ask 只能发给绑定的本人，请省略 --to 和 --department。给他人发消息请使用 send。")
+		}
+		if timeoutSet && (r.Timeout <= 0 || r.Timeout > 24*time.Hour) {
 			return r, bad
 		}
 	}
@@ -105,7 +134,10 @@ func parse(args []string, input io.Reader) (bridge.Request, error) {
 			return r, bad
 		}
 		r.ID = f.Arg(0)
-	case "session":
+		if f.NArg() == 1 && r.ID == "" {
+			return r, bad
+		}
+	case "session", "status", "revoke", "stop":
 		if f.NArg() != 0 {
 			return r, bad
 		}
@@ -141,6 +173,9 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	if args[0] == "logs" {
+		return 0, showLogs(ctx, dir, args[1:])
+	}
 	if args[0] == "init" || args[0] == "doctor" {
 		if len(args) != 1 {
 			return 2, errors.New("init 和 doctor 无需参数")
@@ -148,19 +183,26 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 		return 0, setup(ctx, dir, args[0])
 	}
 	if args[0] == "serve" {
-		return 0, serve(ctx, dir, args[1:])
+		return 0, serve(ctx, dir, args[1:], false)
+	}
+	if args[0] == "_service" {
+		err := serve(ctx, dir, []string{"--live"}, true)
+		if err != nil {
+			fmt.Println(err)
+		}
+		return 0, err
 	}
 	if len(args) == 2 && args[0] == "cancel" && args[1] == "--hook" {
 		id := hookSession(os.Stdin)
 		if id == "" {
 			return 0, nil
 		}
-		if name := os.Getenv("MAZAI_SESSION"); name != "" {
-			id = name
+		if id == "default" {
+			return 0, nil
 		}
 		hookCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
-		_, _ = call(hookCtx, filepath.Join(dir, "bridge.sock"), bridge.Request{Op: "cancel", Session: id})
+		_, _ = call(hookCtx, filepath.Join(dir, "bridge.sock"), bridge.Request{Op: "cancel", Session: id, Agent: "codex"})
 		return 0, nil
 	}
 	r, err := parse(args, os.Stdin)
@@ -172,14 +214,34 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 		return 0, nil
 	}
 	path := filepath.Join(dir, "bridge.sock")
+	if r.Op == "send" || r.Op == "ask" {
+		if err := ensureService(ctx, dir, r); err != nil {
+			return 1, err
+		}
+		if cwd, err := os.Getwd(); err == nil {
+			r.Project = filepath.Base(cwd)
+		}
+	}
 	res, err := call(ctx, path, r)
+	if errors.Is(err, errOffline) && (r.Op == "status" || r.Op == "stop") {
+		res.Status = "stopped"
+		err = nil
+	}
+	if r.Op == "status" && (res.Code == "SESSION_NOT_ALLOWED" || res.Code == "UNKNOWN_COMMAND") {
+		return 1, errLegacy
+	}
 	if err == nil && r.Op == "ask" && res.Status == "waiting" && r.Wait > 0 {
 		// Keep stdout machine-readable and publish the recovery ID immediately.
 		json.NewEncoder(os.Stderr).Encode(res)
 		r.Op, r.ID, r.Text = "wait", res.ID, ""
 		res, err = call(ctx, path, r)
 	}
-	if ctx.Err() != nil && (r.Op == "ask" || r.Op == "wait") {
+	// Never turn a signal before the ask receipt into a session-wide
+	// cancellation. The server observes a disconnected ask via its context.
+	if ctx.Err() != nil && r.Op == "ask" && res.ID != "" {
+		r.ID = res.ID
+	}
+	if ctx.Err() != nil && (r.Op == "ask" || r.Op == "wait") && r.ID != "" {
 		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		r.Op, r.Text, r.Wait = "cancel", "", 0

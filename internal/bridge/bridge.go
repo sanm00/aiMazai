@@ -34,17 +34,29 @@ type Subscriber interface {
 type IdentityVerifier interface{ Verify(context.Context) error }
 
 type Request struct {
-	Op, Via, Session, To, Department, Text, ID string
-	Timeout, Wait                              time.Duration
+	Op, Via, Agent, Session, Project, To, Department, Text, ID string
+	Timeout, Wait                                              time.Duration
+	Proof                                                      []byte `json:"proof,omitempty"`
 }
+
+const reconnectGrace = 30 * time.Second
+
+// AskSelfOnly is returned before approval or delivery when a caller tries
+// to override the locally bound recipient of an interactive request.
+const AskSelfOnly = "ASK_SELF_ONLY"
+
 type Result struct {
-	Demo       bool        `json:"demo,omitempty"`
-	Status     string      `json:"status"`
-	ID         string      `json:"request_id,omitempty"`
-	Content    string      `json:"content,omitempty"`
-	Code       string      `json:"code,omitempty"`
-	Candidates []Candidate `json:"candidates,omitempty"`
-	Session    string      `json:"session,omitempty"`
+	RequestScoped    bool        `json:"request_scoped,omitempty"`
+	ReconnectSeconds int         `json:"reconnect_seconds,omitempty"`
+	Authorized       *bool       `json:"ask_authorized,omitempty"`
+	Demo             bool        `json:"demo,omitempty"`
+	Status           string      `json:"status"`
+	ID               string      `json:"request_id,omitempty"`
+	Content          string      `json:"content,omitempty"`
+	Code             string      `json:"code,omitempty"`
+	Candidates       []Candidate `json:"candidates,omitempty"`
+	Session          string      `json:"session,omitempty"`
+	Agent            string      `json:"agent,omitempty"`
 }
 
 func Error(code string) *Result { return &Result{Status: "error", Code: code} }
@@ -57,15 +69,27 @@ func NewID() string {
 }
 
 type pending struct {
-	id, session  string
-	receipt      Receipt
-	until        time.Time
-	state, reply string
-	changed      chan struct{}
+	early              []Event
+	id, session, agent string
+	receipt            Receipt
+	until              time.Time
+	state, reply       string
+	changed            chan struct{}
+	waiters            int
+	reconnectBy        time.Time
+	timer              *time.Timer
+	abort              context.CancelFunc
+	log                LogEvent
 }
 
 func (p *pending) set(state string) {
 	p.state = state
+	if p.log != nil {
+		p.log("request", state, p.id, p.agent)
+	}
+	if !p.active() {
+		p.clearGrace()
+	}
 	if state != "replied" {
 		p.reply = ""
 	}
@@ -74,53 +98,168 @@ func (p *pending) set(state string) {
 }
 func (p *pending) active() bool { return p.state == "waiting" || p.state == "replied" }
 func (p *pending) expire(now time.Time) {
-	if p.active() && !now.Before(p.until) {
+	if !p.active() {
+		return
+	}
+	if !now.Before(p.until) {
 		p.set("expired")
+	} else if !p.reconnectBy.IsZero() && !now.Before(p.reconnectBy) {
+		p.set("cancelled")
 	}
 }
 
-type Hub struct {
-	channel  Channel
-	owner    string
-	demo     bool
-	mu       sync.Mutex
-	delivery sync.Mutex // gate incoming events only while an ask is getting its parent ID
-	enabled  map[string]map[string]context.CancelFunc
-	requests map[string]*pending
-	seen     map[string]time.Time
+// All request transitions run under Hub.mu, including timer callbacks.
+func (p *pending) clearGrace() {
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	p.reconnectBy = time.Time{}
 }
 
-func New(ch Channel, owner string, demo bool) *Hub {
-	return &Hub{channel: ch, owner: owner, demo: demo, enabled: map[string]map[string]context.CancelFunc{}, requests: map[string]*pending{}, seen: map[string]time.Time{}}
+// The initial ask hands its ID to a separate wait connection. The last
+// blocking waiter to leave gets the same window to reconnect. A buffered
+// reply does not extend the window. Expire also checks it on every read.
+func (h *Hub) allowReconnect(p *pending) {
+	if !p.active() || p.waiters != 0 {
+		return
+	}
+	p.reconnectBy = time.Now().Add(reconnectGrace)
+	deadline := p.reconnectBy
+	if p.until.Before(deadline) {
+		deadline = p.until
+	}
+	p.timer = time.AfterFunc(time.Until(deadline), func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		// A previously scheduled timer may already have fired during reconnect.
+		p.expire(time.Now())
+	})
 }
+
+// ApproveAsk is provided only by the local service. A nil result means
+// explicit approval and a ready reply subscription.
+type ApproveAsk func(ctx context.Context, session, project string) *Result
+
+// LogEvent receives only fixed event names, states and a local identifier.
+type LogEvent func(event, state, id, agent string)
+
+type Hub struct {
+	Log       LogEvent // set before serving requests
+	approve   ApproveAsk
+	prompting map[string]context.CancelFunc
+	channel   Channel
+	owner     string
+	demo      bool
+	mu        sync.Mutex
+	enabled   map[string]bool
+	requests  map[string]*pending
+	seen      map[string]time.Time
+}
+
+func New(ch Channel, owner string, demo bool, approve ApproveAsk) *Hub {
+	return &Hub{channel: ch, owner: owner, demo: demo, approve: approve,
+		prompting: make(map[string]context.CancelFunc),
+		enabled:   make(map[string]bool),
+		requests:  make(map[string]*pending), seen: make(map[string]time.Time)}
+}
+
+var AgentName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+func (r Request) scope() string { return r.Agent + "/" + r.Session }
 
 var SessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
 
-func (h *Hub) Authorize(session string, on bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if on {
-		if h.enabled[session] == nil {
-			h.enabled[session] = map[string]context.CancelFunc{}
-		}
-		return
+func (h *Hub) revoke(session string) {
+	if abort := h.prompting[session]; abort != nil {
+		abort()
 	}
-	for _, cancel := range h.enabled[session] {
-		cancel()
+	for _, p := range h.requests {
+		if p.session == session {
+			p.cancel()
+		}
 	}
 	delete(h.enabled, session)
-	h.cancelSession(session)
 }
-func (h *Hub) cancelSession(session string) {
-	for _, p := range h.requests {
-		if p.session == session && p.active() {
-			if cancel := h.enabled[session][p.id]; cancel != nil {
-				cancel()
-			}
-			p.set("cancelled")
+
+// Called with mu held. Never block cancellation or other sessions on the GUI.
+func (h *Hub) authorizeAsk(ctx context.Context, r Request, id string) *Result {
+	if h.demo || h.enabled[r.scope()] {
+		return nil
+	}
+	// Anonymous approvals are scoped to this invocation. Never create a
+	// reusable "default" grant, even while another dialog is open.
+	anonymous := r.Session == "default"
+	if h.approve == nil {
+		return Error("ASK_PROMPT_UNAVAILABLE")
+	}
+	if !anonymous && h.prompting[r.scope()] != nil {
+		return Error("ASK_IN_PROGRESS")
+	}
+	promptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	label := r.Agent + " / " + r.Session
+	if anonymous {
+		label = "一次性请求 " + r.Agent + " / " + id[4:12]
+	} else {
+		h.prompting[r.scope()] = cancel
+	}
+	h.mu.Unlock()
+	problem := h.approve(promptCtx, label, r.Project)
+	h.mu.Lock()
+	if !anonymous {
+		delete(h.prompting, r.scope())
+	}
+	if promptCtx.Err() != nil {
+		return &Result{Status: "cancelled"}
+	}
+	if problem != nil {
+		return problem
+	}
+	if !anonymous {
+		h.enabled[r.scope()] = true
+	}
+	if h.Log != nil {
+		h.Log("approval", "allowed", id, r.Agent)
+	}
+	return nil
+}
+
+func (p *pending) cancel() {
+	if p.active() {
+		if p.abort != nil {
+			p.abort()
 		}
+		p.set("cancelled")
 	}
 }
+
+// A shorthand cancellation is safe only for an unambiguous named session.
+func (h *Hub) cancelSingle(session string) *Result {
+	var target *pending
+	for _, p := range h.requests {
+		if p.session != session {
+			continue
+		}
+		p.expire(time.Now())
+		if !p.active() {
+			continue
+		}
+		if target != nil {
+			return Error("REQUEST_ID_REQUIRED")
+		}
+		target = p
+	}
+	if target != nil {
+		target.cancel()
+		return &Result{Status: "cancelled", ID: target.id}
+	}
+	if abort := h.prompting[session]; abort != nil {
+		abort()
+	}
+	return &Result{Status: "cancelled"}
+}
+
 func (h *Hub) Prune(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -141,27 +280,35 @@ func (h *Hub) Receive(e Event) {
 	if e.Sender != h.owner || e.Sender == "" || e.ID == "" || e.Parent == "" || e.Chat == "" || len(e.Text) > 16384 || strings.TrimSpace(e.Text) == "" {
 		return
 	}
-	h.delivery.Lock()
-	defer h.delivery.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	now := time.Now()
 	if _, dup := h.seen[e.ID]; dup {
 		return
 	}
 	for _, p := range h.requests {
-		if p.receipt.ID != e.Parent || p.receipt.Chat != e.Chat {
-			continue
-		}
-		p.expire(now)
-		if p.state != "waiting" {
+		if p.receipt.ID == e.Parent && p.receipt.Chat == e.Chat {
+			h.deliver(p, e)
 			return
 		}
-		h.seen[e.ID] = now.Add(25 * time.Hour)
-		p.reply = e.Text
-		p.set("replied")
+	}
+	// A very fast reply may precede Send's receipt. Keep a bounded set of
+	// candidates only on asks already in flight, never blocking other sends.
+	for _, p := range h.requests {
+		if p.abort != nil && p.state == "waiting" && len(p.early) < 32 {
+			p.early = append(p.early, e)
+		}
+	}
+}
+
+func (h *Hub) deliver(p *pending, e Event) {
+	now := time.Now()
+	p.expire(now)
+	if _, dup := h.seen[e.ID]; dup || p.state != "waiting" {
 		return
 	}
+	h.seen[e.ID] = now.Add(25 * time.Hour)
+	p.reply = e.Text
+	p.set("replied")
 }
 
 func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
@@ -173,52 +320,77 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	if r.Via != "" && r.Via != h.channel.Name() {
 		return Error("CHANNEL_UNAVAILABLE")
 	}
+	if r.Agent == "" {
+		r.Agent = "unknown"
+	}
+	if !AgentName.MatchString(r.Agent) {
+		return Error("INVALID_AGENT")
+	}
+	if r.Session == "" || r.Op == "send" {
+		r.Session = "default"
+	}
 	if !SessionName.MatchString(r.Session) {
 		return Error("INVALID_SESSION")
-	}
-	if r.Op == "ask" {
-		h.delivery.Lock()
-		defer h.delivery.Unlock()
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if ctx.Err() != nil {
 		return Error("INTERRUPTED")
 	}
-	if !h.demo && (r.Session == "default" || h.enabled[r.Session] == nil) {
-		return &Result{Status: "error", Code: "SESSION_NOT_ALLOWED", Session: r.Session}
-	}
 	switch r.Op {
+	case "status":
+		allowed := h.enabled[r.scope()]
+		return &Result{Status: "running", RequestScoped: true, Agent: r.Agent, Session: r.Session, Authorized: &allowed, ReconnectSeconds: int(reconnectGrace / time.Second)}
+	case "revoke":
+		if r.Session == "default" {
+			return Error("SESSION_REQUIRED")
+		}
+		h.revoke(r.scope())
+		return &Result{Status: "revoked"}
 	case "ask", "send":
 		if len(r.Text) > 16384 || strings.TrimSpace(r.Text) == "" {
 			return Error("INVALID_TEXT")
 		}
+		id := NewID()
+		if h.Log != nil {
+			h.Log(r.Op, "start", id, r.Agent)
+			defer func() {
+				if result != nil {
+					state := result.Status
+					if result.Code != "" {
+						state = result.Code
+					}
+					h.Log(r.Op, state, id, r.Agent)
+				}
+			}()
+		}
+		var target Target
 		if r.Op == "ask" {
+			if r.To != "" || r.Department != "" {
+				return Error(AskSelfOnly)
+			}
 			if _, ok := h.channel.(Subscriber); !ok {
 				return Error("ASK_UNSUPPORTED")
 			}
-			if r.Timeout <= 0 || r.Timeout > 24*time.Hour || r.To != "" || r.Department != "" {
+			if r.Timeout <= 0 || r.Timeout > 24*time.Hour {
 				return Error("INVALID_ASK")
 			}
-			r.To = "me"
+			if problem := h.authorizeAsk(ctx, r, id); problem != nil {
+				return problem
+			}
+			target = Target{Name: "me"}
+		} else {
+			if strings.TrimSpace(r.To) == "" || len(r.To) > 200 || len(r.Department) > 300 || (r.Department != "" && r.To == "me") {
+				return Error("INVALID_RECIPIENT")
+			}
+			target = Target{Name: r.To, Department: r.Department}
 		}
-		if strings.TrimSpace(r.To) == "" || len(r.To) > 200 || len(r.Department) > 300 || (r.Department != "" && r.To == "me") {
-			return Error("INVALID_RECIPIENT")
-		}
-		id := NewID()
-		target := Target{r.To, r.Department}
 		var p *pending
 		if r.Op == "ask" {
-			h.cancelSession(r.Session)
-			p = &pending{id: id, session: r.Session, until: time.Now().Add(r.Timeout), state: "waiting", changed: make(chan struct{})}
+			p = &pending{id: id, session: r.scope(), agent: r.Agent, until: time.Now().Add(r.Timeout), state: "waiting", changed: make(chan struct{}), log: h.Log}
 			h.requests[id] = p
-		}
-		// Revocation also interrupts a lookup or a send still in progress.
-		if active := h.enabled[r.Session]; active != nil {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			active[id] = cancel
-			defer func() { cancel(); delete(active, id) }()
+			ctx, p.abort = context.WithCancel(ctx)
+			defer func() { p.abort(); p.abort = nil; p.early = nil }()
 		}
 		h.mu.Unlock()
 		receipt, problem := h.channel.Send(ctx, target, r.Text, id)
@@ -238,26 +410,52 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			return Error("SEND_UNCONFIRMED")
 		}
 		p.receipt = receipt
+
+		if ctx.Err() != nil && p.active() {
+			p.set("cancelled")
+		}
 		p.expire(time.Now())
-		return &Result{Status: p.state, ID: id}
+		h.allowReconnect(p)
+		// Return a receipt even for an early reply. The wait operation
+		// still performs identity verification and single-use delivery.
+		receiptResult := &Result{Status: p.state, ID: id}
+		for _, e := range p.early {
+			if e.Chat == receipt.Chat && e.Parent == receipt.ID {
+				h.deliver(p, e)
+			}
+		}
+		return receiptResult
 	case "wait", "cancel":
 		if r.Op == "cancel" && r.ID == "" {
-			h.cancelSession(r.Session)
-			return &Result{Status: "cancelled"}
+			if r.Session == "default" {
+				return Error("REQUEST_ID_REQUIRED")
+			}
+			return h.cancelSingle(r.scope())
+		}
+		if !h.demo && r.Op == "wait" && r.Session != "default" && !h.enabled[r.scope()] {
+			return Error("SESSION_NOT_ALLOWED")
 		}
 		p := h.requests[r.ID]
-		if p == nil || p.session != r.Session {
+		if p == nil || p.session != r.scope() {
 			return Error("UNKNOWN_REQUEST")
 		}
 		p.expire(time.Now())
 		if r.Op == "cancel" {
-			if p.active() {
-				p.set("cancelled")
-			}
+			p.cancel()
 			return &Result{Status: p.state, ID: p.id}
 		}
 		if r.Wait < 0 || r.Wait > 24*time.Hour {
 			return Error("INVALID_WAIT")
+		}
+		// Only a blocking wait owns the request. A zero-duration poll never
+		// postpones cleanup. Keep ownership through the identity check.
+		if p.active() && r.Wait > 0 {
+			p.clearGrace()
+			p.waiters++
+			defer func() {
+				p.waiters--
+				h.allowReconnect(p)
+			}()
 		}
 		if p.state == "waiting" && r.Wait > 0 {
 			changed := p.changed

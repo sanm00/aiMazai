@@ -9,7 +9,7 @@
 
 [简体中文](README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-Mazai connects a running local agent on macOS to Feishu. Share a PR review with a colleague, or ask yourself a question and return the quoted reply to the waiting agent. The Go CLI handles recipient lookup and message routing. The optional [Skill](skills/mazai/SKILL.md) teaches agents when to use it.
+Mazai connects a running local agent on macOS to Feishu. Share a PR review with a colleague, or ask yourself a question and return the quoted reply to the waiting agent. The Go CLI handles recipient lookup and message routing. The optional [Skill](skills/mazai/SKILL.md) defaults to `ask` for notifications to you. Reply by quoting the message in Feishu. Notifications to colleagues and explicit one-way requests use `send`.
 
 - `send` delivers a single text message. Ambiguous names require clarification.
 - `ask` sends a question only to the locally bound owner. Quote that specific message when replying.
@@ -33,16 +33,27 @@ In terminal B, run the following command. The explicit demo channel prevents del
 ./mazai ask --via demo --wait 2m "Review complete. Fix the failing test?"
 ```
 
-In terminal A, type `reply req_... Yes, fix it`, replacing `req_...` with the printed request ID. Terminal B receives JSON with `"demo":true` and `"status":"replied"`. If the command returned `waiting`, use `./mazai wait --via demo req_...` to retrieve the reply. Type `quit` in A to exit.
+In terminal A, type `reply req_... Yes, fix it`, replacing `req_...` with the printed request ID. Terminal B receives JSON with `"demo":true` and `"status":"replied"`. If the command returned `waiting`, reconnect within 30 seconds using `./mazai wait --via demo req_...` to retrieve the reply. Type `quit` in A to exit.
 
 ## Use Feishu
 
-1. Set up lark-cli with a signed-in user and bot in the same app. Enable direct messaging and subscribe to `im.message.receive_v1`. Name lookup needs user search permission. Run `./mazai doctor` for a dry run.
-2. Stop the demo and run `./mazai serve --live` in a trusted terminal. Verify the identity before typing `yes`. No manual credentials or configuration file are required.
-3. Put the executable on the agent's PATH. Run `mazai session` inside that session. If it prints `default`, start the agent with a unique `MAZAI_SESSION` value. In the service terminal, type `allow SESSION_NAME`, substituting the actual name. Use `revoke SESSION_NAME` to withdraw access.
-4. To share a review, explicitly request the recipient and content. For a remote decision, ask your agent to use Mazai and wait for your reply. You can install the [Skill](skills/mazai/SKILL.md) in a supported host.
+1. Exit the demo or an older foreground service with `quit`. Sign in with lark-cli and configure bot direct messages and the message event subscription.
+2. Run `make install` and put `mazai` on the agent's PATH. Run `mazai init` once in a local terminal to confirm your app and account. Existing bindings still work.
+3. Copy the [Skill](skills/mazai/SKILL.md) into your agent's skills directory to use natural language. No hook is required.
 
-**Only authorize trusted local agents.** Authorized sessions can send text to colleagues. Other processes running as the same OS user can impersonate a session name. Keep local approvals enabled. Replies may enter a cloud model's context. Restarting the service clears grants and pending messages but keeps the owner binding in `~/.mazai`.
+By default, the CLI stays connected until a reply, cancellation or expiry. Ctrl+C requests immediate cancellation. After an unexpected disconnect or the end of a `--wait` segment, resume with `mazai wait req_...` within 30 seconds. Otherwise the service cancels the request and discards unread replies. The Skill cancels when it receives local input. The optional [Codex hook](examples/hooks.example.json) helps if the host keeps the CLI running and queues local input.
+
+Both `send` and `ask` start the background service on demand. **Sending requires no session approval.** Only the bound owner can receive an `ask`. Use `send` for colleagues. Codex supplies its thread ID automatically. A stable session needs approval once. Hosts without an ID can ask with separate approval for every request. No environment variable is required. Denial or a 60-second timeout prevents delivery.
+
+Use `mazai status` to check approval, `mazai cancel req_...` to discard a specific pending question, or `mazai revoke` to withdraw the session's grant. `mazai stop` clears all in-memory grants and pending requests. The account binding survives.
+
+**Use a trusted OS account.** After binding, other processes running as you can send text and impersonate session names. Keep local approvals for sensitive operations enabled. Replies may enter a cloud model's context.
+
+## Service logs and concurrent requests
+
+Each question gets an independent ID, even within one session. Use `mazai wait req_...` to resume it. Codex is detected automatically. Other hosts can pass a label such as `--agent cursor` after the subcommand. Repeat that label on wait and cancel. Keep IDs local. Hosts sharing a macOS user are in the same trust boundary.
+
+Run `mazai logs` for the latest 50 lines or `mazai logs -n 100 -f` to follow events. Logs include the agent label (or `unknown`), operation, state and a short reference. They omit bodies, recipients, full request IDs and credentials.
 
 ## Development
 
