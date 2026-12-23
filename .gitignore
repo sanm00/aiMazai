@@ -1,0 +1,26 @@
+# Local builds and test output
+/mazai
+/center
+/bin/
+/dist/
+*.test
+/coverage.out
+/coverage.html
+__pycache__/
+*.py[cod]
+
+# Local account data and developer overrides
+/.mazai/
+/config.json
+/feishu-binding.json
+/hooks.json
+*.sock
+.env
+.env.*
+!.env.example
+*.log
+
+# Editor and macOS metadata
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,217 @@
+// Package feishu is the only package that knows lark-cli, recipient IDs or IM schemas.
+package feishu
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"mazai/internal/bridge"
+)
+
+var (
+	openID      = regexp.MustCompile(`^ou_[a-zA-Z0-9_-]{4,120}$`)
+	profileName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$`)
+)
+
+type Client struct {
+	bin     string
+	bound   binding
+	name    string
+	refresh bool
+}
+
+func (*Client) Name() string { return "feishu" }
+func (c *Client) cmd(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, c.bin, append([]string{"--profile", c.bound.Profile}, args...)...)
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
+}
+
+// Never include raw CLI diagnostics, credentials or directory results in errors.
+func (c *Client) run(ctx context.Context, dst any, stdin []byte, args ...string) bool {
+	cmd := c.cmd(ctx, args...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	var envelope struct {
+		OK   *bool
+		Data json.RawMessage
+		Dry  bool `json:"dry_run"`
+	}
+	if json.Unmarshal(out, &envelope) != nil || envelope.Dry || (envelope.OK != nil && !*envelope.OK) {
+		return false
+	}
+	if len(envelope.Data) > 0 {
+		out = envelope.Data
+	}
+	return json.Unmarshal(out, dst) == nil
+}
+
+type user struct {
+	ID         string `json:"open_id"`
+	Name       string `json:"localized_name"`
+	Email      string `json:"enterprise_email"`
+	Department string
+	External   bool  `json:"is_cross_tenant"`
+	Active     *bool `json:"is_activated"`
+}
+type directory struct {
+	Users []user
+	More  bool `json:"has_more"`
+}
+
+func (d directory) resolve(t bridge.Target) (string, *bridge.Result) {
+	if d.More {
+		return "", bridge.Error("REFINE_RECIPIENT")
+	}
+	var matches []bridge.Candidate
+	var id string
+	for _, u := range d.Users {
+		if u.External || !openID.MatchString(u.ID) || (u.Active != nil && !*u.Active) {
+			continue
+		}
+		if u.Name != t.Name && !(strings.Contains(t.Name, "@") && strings.EqualFold(t.Name, u.Email)) {
+			continue
+		}
+		if t.Department != "" && !strings.Contains(u.Department, t.Department) {
+			continue
+		}
+		matches = append(matches, bridge.Candidate{Name: u.Name, Department: u.Department})
+		id = u.ID
+	}
+	switch len(matches) {
+	case 0:
+		return "", bridge.Error("RECIPIENT_NOT_FOUND")
+	case 1:
+		return id, nil
+	default:
+		return "", &bridge.Result{Status: "error", Code: "AMBIGUOUS_RECIPIENT", Candidates: matches}
+	}
+}
+func (c *Client) Send(parent context.Context, t bridge.Target, text, key string) (bridge.Receipt, *bridge.Result) {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	var receipt bridge.Receipt
+	if c.Verify(ctx) != nil {
+		if parent.Err() != nil {
+			return receipt, bridge.Error("INTERRUPTED")
+		}
+		return receipt, bridge.Error("IDENTITY_UNVERIFIED")
+	}
+	id := c.bound.Owner
+	if t.Name != "me" {
+		var d directory
+		if !c.run(ctx, &d, nil, "contact", "+search-user", "--as", "user", "--query", t.Name, "--exclude-external-users", "--format", "json") {
+			return receipt, bridge.Error("SEARCH_FAILED")
+		}
+		var problem *bridge.Result
+		id, problem = d.resolve(t)
+		if problem != nil {
+			return receipt, problem
+		}
+		if c.Verify(ctx) != nil {
+			if parent.Err() != nil {
+				return receipt, bridge.Error("INTERRUPTED")
+			}
+			return receipt, bridge.Error("IDENTITY_UNVERIFIED")
+		}
+	}
+	body, _ := json.Marshal(map[string]string{"text": text})
+	var result struct {
+		Message string `json:"message_id"`
+		Chat    string `json:"chat_id"`
+	}
+	if !c.run(ctx, &result, body, "im", "+messages-send", "--as", "bot", "--user-id", id, "--msg-type", "text", "--content", "-", "--idempotency-key", key, "--format", "json") || !strings.HasPrefix(result.Message, "om_") || !strings.HasPrefix(result.Chat, "oc_") {
+		return receipt, bridge.Error("SEND_UNCONFIRMED")
+	}
+	return bridge.Receipt{ID: result.Message, Chat: result.Chat}, nil
+}
+
+const eventKey = "im.message.receive_v1"
+
+func parseEvent(line []byte) (bridge.Event, bool) {
+	var e struct {
+		Type, Content string
+		Kind          string `json:"message_type"`
+		SenderType    string `json:"sender_type"`
+		Sender        string `json:"sender_id"`
+		ID            string `json:"message_id"`
+		Parent        string `json:"reply_to"`
+		Chat          string `json:"chat_id"`
+		ChatType      string `json:"chat_type"`
+		Created       string `json:"create_time"`
+		Updated       string `json:"update_time"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != eventKey || e.ChatType != "p2p" || e.SenderType != "user" || e.Kind != "text" ||
+		!strings.HasPrefix(e.ID, "om_") || !strings.HasPrefix(e.Parent, "om_") || !strings.HasPrefix(e.Chat, "oc_") || (e.Updated != "" && e.Updated != e.Created) {
+		return bridge.Event{}, false
+	}
+	return bridge.Event{ID: e.ID, Parent: e.Parent, Chat: e.Chat, Sender: e.Sender, Text: e.Content}, true
+}
+func (c *Client) Listen(parent context.Context, ready func(), receive func(bridge.Event)) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	cmd := c.cmd(ctx, "event", "consume", eventKey, "--as", "bot")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	// Lark uses stdin EOF for graceful shutdown. Keep the pipe open.
+	cmd.Cancel = stdin.Close
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	defer cmd.Wait()
+	defer cancel()
+	marked := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		started := false
+		for sc.Scan() {
+			if !started && strings.Contains(sc.Text(), "[event] ready event_key="+eventKey) {
+				close(marked)
+				started = true
+			}
+		}
+		if !started || sc.Err() != nil {
+			cancel()
+		}
+	}()
+	select {
+	case <-marked:
+		ready()
+	case <-ctx.Done():
+		return errors.New("飞书订阅失败，请检查登录状态、钥匙串和事件权限")
+	case <-time.After(30 * time.Second):
+		return errors.New("飞书订阅就绪超时")
+	}
+	return scan(stdout, receive)
+}
+func scan(stdout io.Reader, receive func(bridge.Event)) error {
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		if e, ok := parseEvent(sc.Bytes()); ok {
+			receive(e)
+		}
+	}
+	return errors.New("飞书订阅中断，服务已停止，请检查 lark-cli 后重新启动")
+}
