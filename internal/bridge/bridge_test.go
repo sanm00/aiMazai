@@ -245,6 +245,9 @@ func TestWaitConnectionOwnership(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if r := h.Do(context.Background(), Request{Op: "request_status", Session: "a", ID: id}); r.Status != "waiting" || r.ReconnectUntil != nil || r.Deadline == nil {
+		t.Fatal(r)
+	}
 	first()
 	if r := <-a; r.Code != "INTERRUPTED" {
 		t.Fatal(r)
@@ -292,12 +295,17 @@ func TestNewAskUnaffectedByOldGrace(t *testing.T) {
 func TestAnonymousAndNamedGrants(t *testing.T) {
 	prompts := 0
 	h := New(Demo{io.Discard}, "me", false, func(context.Context, string, string) *Result { prompts++; return nil })
+	grants := map[string]string{}
 	do := func(agent, session, op, id string) *Result {
-		var grant string
+		grant := grants[id]
 		if op == "ask" {
 			grant = authorize(t, h, agent, session)
 		}
-		return h.Do(context.Background(), Request{Op: op, Agent: agent, Session: session, ID: id, Grant: grant, Text: "question", Timeout: time.Hour})
+		res := h.Do(context.Background(), Request{Op: op, Agent: agent, Session: session, ID: id, Grant: grant, Text: "question", Timeout: time.Hour})
+		if op == "ask" {
+			grants[res.ID] = grant
+		}
+		return res
 	}
 	one := do("cursor", "", "ask", "")
 	two := do("cursor", "", "ask", "")
@@ -356,14 +364,24 @@ func TestConcurrentAnonymousEarlyReplies(t *testing.T) {
 	defer cancel()
 	ch := parallelChannel{Demo{io.Discard}, make(chan string, 2), make(chan struct{})}
 	h := New(ch, "me", false, accepted)
-	results := make(chan *Result, 2)
+	type turn struct {
+		result *Result
+		grant  string
+	}
+	results := make(chan turn, 2)
 	for range 2 {
 		grant := authorize(t, h, "", "")
-		go func() { results <- h.Do(ctx, Request{Op: "ask", Grant: grant, Timeout: time.Minute, Text: "test"}) }()
+		go func() {
+			results <- turn{h.Do(ctx, Request{Op: "ask", Grant: grant, Timeout: time.Minute, Text: "test"}), grant}
+		}()
 	}
 	for range 2 {
 		select {
 		case id := <-ch.started:
+			// Repeated events must not fill the bounded early reply queue.
+			for range 64 {
+				h.Receive(Event{"duplicate", "local", "unrelated", "me", "ignored"})
+			}
 			h.Receive(Event{NewID(), "local", id, "me", "reply-" + id})
 		case <-ctx.Done():
 			t.Fatal("one ask blocked a second ask")
@@ -371,8 +389,9 @@ func TestConcurrentAnonymousEarlyReplies(t *testing.T) {
 	}
 	close(ch.release)
 	for range 2 {
-		r := <-results
-		w := h.Do(ctx, Request{Op: "wait", ID: r.ID})
+		result := <-results
+		r := result.result
+		w := h.Do(ctx, Request{Op: "wait", ID: r.ID, Grant: result.grant})
 		if r.Status != "waiting" || w.Content != "reply-"+r.ID {
 			t.Fatal(r, w)
 		}
@@ -459,7 +478,7 @@ func TestAskNotificationOnly(t *testing.T) {
 	check()
 }
 
-func TestSingleUseGrant(t *testing.T) {
+func TestConversationGrantBoundaries(t *testing.T) {
 	ctx := context.Background()
 	ch := &targetRecorder{}
 	h := New(ch, "owner", false, accepted)
@@ -467,11 +486,11 @@ func TestSingleUseGrant(t *testing.T) {
 	next := func() string { return authorize(t, h, q.Agent, "") }
 	q.Grant = next()
 	if !strings.HasPrefix(q.Grant, "grant_") {
-		t.Fatal("missing one-shot grant")
+		t.Fatal("missing conversation grant")
 	}
 	wrong := q
 	wrong.Agent = "other"
-	if r := h.Do(ctx, wrong); !r.NotificationOnly {
+	if r := h.Do(ctx, wrong); r.Code != "UNKNOWN_GRANT" {
 		t.Fatal(r)
 	}
 	wrong = q
@@ -479,22 +498,22 @@ func TestSingleUseGrant(t *testing.T) {
 	if r := h.Do(ctx, wrong); r.Code != AskSelfOnly {
 		t.Fatal(r)
 	}
-	if r := h.Do(ctx, q); r.Status != "waiting" || r.ID == "" || r.NotificationOnly || !strings.Contains(ch.texts[1], "请引用") {
+	if r := h.Do(ctx, q); r.Status != "waiting" || r.ID == "" || r.NotificationOnly || !strings.Contains(ch.texts[0], "请引用") {
 		t.Fatal(r)
 	}
-	if r := h.Do(ctx, q); !r.NotificationOnly {
-		t.Fatal("reused", r)
+	if r := h.Do(ctx, q); r.Code != "ASK_IN_PROGRESS" || len(ch.texts) != 1 {
+		t.Fatal("overlapping question", r)
 	}
 	q.Grant = next()
 	if r := h.Do(ctx, Request{Op: "revoke", Agent: q.Agent, Grant: q.Grant}); r.Status != "revoked" {
 		t.Fatal(r)
 	}
-	if r := h.Do(ctx, q); !r.NotificationOnly {
+	if r := h.Do(ctx, q); r.Code != "UNKNOWN_GRANT" || len(ch.texts) != 1 {
 		t.Fatal("revoked", r)
 	}
 	q.Grant = next()
 	h.Prune(time.Now().Add(24 * time.Hour))
-	if r := h.Do(ctx, q); !r.NotificationOnly {
+	if r := h.Do(ctx, q); r.Code != "UNKNOWN_GRANT" || len(ch.texts) != 1 {
 		t.Fatal("expired", r)
 	}
 }
@@ -510,7 +529,100 @@ func TestConcurrentUseOfSingleGrant(t *testing.T) {
 	if second.Status == "waiting" {
 		first, second = second, first
 	}
-	if first.Status != "waiting" || second.Status != "sent" || !second.NotificationOnly || len(h.requests) != 1 {
+	if first.Status != "waiting" || second.Code != "ASK_IN_PROGRESS" || len(h.requests) != 1 {
 		t.Fatal(first, second)
+	}
+}
+
+func TestRequestStatusIsReadOnly(t *testing.T) {
+	ctx := context.Background()
+	h := New(Demo{io.Discard}, "owner", false, accepted)
+	id := ask(t, h, "one")
+	query := Request{Op: "request_status", ID: id, Session: "one"}
+	first := h.Do(ctx, query)
+	if first.Status != "waiting" || first.Delivery != "confirmed" || first.Deadline == nil || first.ReconnectUntil == nil || !first.ReconnectUntil.Before(*first.Deadline) {
+		t.Fatal(first)
+	}
+	h.Receive(Event{"reply", "local", id, "owner", "private"})
+	for _, wrong := range []Request{
+		{Op: query.Op, ID: id, Session: "other"},
+		{Op: query.Op, ID: id, Session: query.Session, Agent: "other"},
+	} {
+		if r := h.Do(ctx, wrong); r.Code != "UNKNOWN_REQUEST" || r.Content != "" || r.Deadline != nil {
+			t.Fatal(r)
+		}
+	}
+	for range 2 {
+		r := h.Do(ctx, query)
+		if r.Status != "reply_ready" || r.Content != "" || r.ReconnectUntil == nil || *r.ReconnectUntil != *first.ReconnectUntil {
+			t.Fatal(r)
+		}
+	}
+	if r := h.Do(ctx, Request{Op: "wait", Session: "one", ID: id}); r.Status != "replied" || r.Content != "private" {
+		t.Fatal(r)
+	}
+	if r := h.Do(ctx, query); r.Status != "consumed" || r.Content != "" || r.ReconnectUntil != nil || r.Deadline != nil {
+		t.Fatal(r)
+	}
+}
+
+func TestStatusAndTakeoverBeforeDelivery(t *testing.T) {
+	ctx := context.Background()
+	for _, expire := range []bool{false, true} {
+		h := New(Demo{io.Discard}, "owner", false, accepted)
+		h.AuthorizationTTL = 10 * time.Second
+		grant := authorize(t, h, "agent", "")
+		q := h.Do(ctx, Request{Op: "ask", Agent: "agent", Grant: grant, Timeout: time.Hour, Text: "ok?"})
+		h.Receive(Event{"event", "local", q.ID, "owner", "private"})
+		query := Request{Op: "request_status", Agent: "agent", ID: q.ID, Grant: grant}
+		ready := h.Do(ctx, query)
+		if ready.Status != "reply_ready" || ready.ReconnectUntil == nil || ready.Deadline == nil || *ready.Deadline != *ready.ReconnectUntil {
+			t.Fatal(ready)
+		}
+		if expire {
+			h.Prune(*ready.Deadline)
+		} else {
+			h.Do(ctx, Request{Op: "cancel", Agent: "agent", ID: q.ID, Grant: grant})
+		}
+		h.Receive(Event{"late", "local", q.ID, "owner", "late"})
+		for _, op := range []string{"request_status", "wait"} {
+			query.Op = op
+			r := h.Do(ctx, query)
+			if r.Content != "" || r.ReconnectUntil != nil || (expire && r.Code != "AUTH_EXPIRED") || (!expire && r.Status != "cancelled") {
+				t.Fatal(r)
+			}
+		}
+	}
+}
+
+func TestApprovalDeadlineInterruptsSend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ch := slowChannel{Demo{io.Discard}, make(chan struct{})}
+	h := New(ch, "owner", false, accepted)
+	h.AuthorizationTTL = 150 * time.Millisecond
+	authorize(t, h, "agent", "one")
+	r := h.Do(ctx, Request{Op: "ask", Agent: "agent", Session: "one", Text: "question", Timeout: time.Hour})
+	if ctx.Err() != nil || r.Code != "AUTH_EXPIRED" || r.Delivery != "uncertain" {
+		t.Fatal(r)
+	}
+}
+
+type missingReceipt struct{ Demo }
+
+func (missingReceipt) Send(context.Context, Target, string, string) (Receipt, *Result) {
+	return Receipt{ID: "missing-chat"}, nil
+}
+
+func TestMissingReceiptNeverConfirmsDelivery(t *testing.T) {
+	h := New(missingReceipt{Demo{io.Discard}}, "owner", true, nil)
+	for _, r := range []Request{
+		{Op: "send", To: "me", Text: "note"},
+		{Op: "ask", Timeout: time.Minute, Text: "question"},
+	} {
+		got := h.Do(context.Background(), r)
+		if got.Code != "SEND_UNCONFIRMED" || got.Delivery != "uncertain" || got.ID != "" || len(h.requests) != 0 {
+			t.Fatal(got)
+		}
 	}
 }

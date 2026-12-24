@@ -30,9 +30,15 @@ func call(parent context.Context, path string, r bridge.Request) (bridge.Result,
 		}
 	case "authorize":
 		r.Op = "authorize_timed"
+		if r.Session == "default" {
+			r.Op = "authorize_conversation"
+		}
 		limit = 105 * time.Second // local dialog + subscription
 	case "ask":
 		r.Op = "ask_timed"
+		if r.Grant != "" {
+			r.Op = "ask_conversation"
+		}
 		limit = 35 * time.Second
 	}
 	if r.File != nil {
@@ -44,6 +50,9 @@ func call(parent context.Context, path string, r bridge.Request) (bridge.Result,
 		key, err := readResumeKey(filepath.Dir(path))
 		if err != nil {
 			if os.IsNotExist(err) {
+				if r.Op == "request_status" || r.Grant != "" {
+					return res, errOffline
+				}
 				return res, errors.New("未找到本地接续凭证，请检查服务是否运行或已经重启")
 			}
 			return res, err

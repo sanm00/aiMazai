@@ -47,7 +47,7 @@ func readResumeKey(dir string) ([]byte, error) {
 }
 
 func needsProof(r bridge.Request) bool {
-	return r.Op == "wait" || (r.Op == "cancel" && r.ID != "")
+	return r.Op == "request_status" || r.Op == "wait" || (r.Op == "cancel" && r.ID != "") || r.Grant != ""
 }
 
 func proof(key []byte, r bridge.Request) []byte {
@@ -55,6 +55,9 @@ func proof(key []byte, r bridge.Request) []byte {
 	for _, field := range []string{r.Op, r.Agent, r.Session, r.ID} {
 		mac.Write([]byte(field))
 		mac.Write([]byte{0})
+	}
+	if r.Grant != "" {
+		mac.Write([]byte(r.Grant))
 	}
 	return mac.Sum(nil)
 }

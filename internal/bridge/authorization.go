@@ -25,7 +25,7 @@ type SessionInfo struct {
 }
 
 // Each hub belongs to one channel and bound owner. Keys are either agent/session
-// or an opaque single-use grant. The public ref is unrelated to either key.
+// or agent-scoped conversation grants. The public ref is unrelated to either key.
 type authorization struct {
 	agent, ref, kind string
 	start, end       time.Time
@@ -101,6 +101,11 @@ func (h *Hub) revokeRef(ref string) *Result {
 }
 
 func (h *Hub) revoke(scope string) {
+	for key := range h.grants {
+		if scope == "" || key == scope {
+			h.removeGrant(key, "revoked")
+		}
+	}
 	for key, cancel := range h.prompting {
 		if scope == "" || key == scope {
 			cancel()
@@ -109,11 +114,6 @@ func (h *Hub) revoke(scope string) {
 	for _, p := range h.requests {
 		if scope == "" || p.session == scope {
 			p.cancel()
-		}
-	}
-	for key := range h.grants {
-		if scope == "" || key == scope {
-			h.removeGrant(key, "revoked")
 		}
 	}
 }
@@ -130,7 +130,7 @@ func (h *Hub) authorize(ctx context.Context, r Request) *Result {
 	if anonymous && r.Renew {
 		return Error("SESSION_REQUIRED")
 	}
-	if h.demo {
+	if h.demo && !anonymous {
 		return &Result{Status: "authorized"}
 	}
 	key := r.scope()
@@ -138,16 +138,17 @@ func (h *Hub) authorize(ctx context.Context, r Request) *Result {
 		life := g.lifetime(time.Now())
 		return &Result{Status: "authorized", Ref: g.ref, Lifetime: &life}
 	}
-	if h.approve == nil {
+	if !h.demo && h.approve == nil {
 		return Error("ASK_PROMPT_UNAVAILABLE")
 	}
 	label := r.Agent + " / " + r.Session
 	kind := "session"
 	ref := randomID()[:12]
 	if anonymous {
-		key = "grant_" + randomID()
-		label = "一次性请求 " + r.Agent + " / " + ref
-		kind = "once"
+		r.Grant = "grant_" + randomID()
+		key = r.scope()
+		label = "临时对话 " + r.Agent + " / " + ref
+		kind = "conversation"
 	}
 	if h.prompting[key] != nil {
 		return Error("ASK_IN_PROGRESS")
@@ -158,9 +159,12 @@ func (h *Hub) authorize(ctx context.Context, r Request) *Result {
 	if h.Log != nil {
 		h.Log("authorization", "requested", ref, r.Agent, nil)
 	}
-	h.mu.Unlock()
-	problem := h.approve(promptCtx, label, r.Project)
-	h.mu.Lock()
+	var problem *Result
+	if !h.demo {
+		h.mu.Unlock()
+		problem = h.approve(promptCtx, label, r.Project)
+		h.mu.Lock()
+	}
 	delete(h.prompting, key)
 	if promptCtx.Err() != nil {
 		return &Result{Status: "cancelled"}
@@ -175,9 +179,7 @@ func (h *Hub) authorize(ctx context.Context, r Request) *Result {
 	h.grants[key] = g
 	life := g.lifetime(now)
 	res := &Result{Status: "authorized", Ref: g.ref, Lifetime: &life}
-	if anonymous {
-		res.Grant = key
-	}
+	res.Grant = r.Grant
 	if h.Log != nil {
 		state := "granted"
 		if r.Renew {
@@ -188,20 +190,33 @@ func (h *Hub) authorize(ctx context.Context, r Request) *Result {
 	return res
 }
 
-// Called under the same lock as request creation. A renewal cannot extend the
-// deadline already captured by an in-flight request.
-func (h *Hub) takeApproval(r Request) (time.Time, bool) {
-	if h.demo {
-		return time.Time{}, true
+// Reserve at most one question at a time for each temporary conversation.
+// A named session can still have several independent requests.
+func (h *Hub) approval(r Request) (time.Time, bool, *Result) {
+	scope := r.scope()
+	if r.Grant == "" {
+		if h.demo {
+			return time.Time{}, true, nil
+		}
+		g, ok := h.grants[scope]
+		return g.end, ok && time.Now().Before(g.end), nil
 	}
-	if r.Session != "default" {
-		g, ok := h.grants[r.scope()]
-		return g.end, ok && r.Grant == "" && time.Now().Before(g.end)
+
+	// Check the previous round before reading the grant. Expiry can
+	// remove it even if the timer has not run since the Mac woke up.
+	for _, p := range h.requests {
+		if p.session != scope || !p.active() {
+			continue
+		}
+		p.expire(time.Now())
+		if p.active() {
+			return time.Time{}, false, Error("ASK_IN_PROGRESS")
+		}
+		break
 	}
-	g, ok := h.grants[r.Grant]
-	if !ok || g.kind != "once" || g.agent != r.Agent {
-		return time.Time{}, false
+	g, ok := h.grants[scope]
+	if !ok || !time.Now().Before(g.end) {
+		return time.Time{}, false, Error("UNKNOWN_GRANT")
 	}
-	h.removeGrant(r.Grant, "used")
-	return g.end, time.Now().Before(g.end)
+	return g.end, true, nil
 }

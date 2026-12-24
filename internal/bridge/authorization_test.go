@@ -50,7 +50,7 @@ func TestSessionLifetimeAndRenewal(t *testing.T) {
 	}
 	grant := authorize(t, h, "cursor", "")
 	list := h.Do(ctx, Request{Op: "sessions"})
-	if len(list.Sessions) != 2 || list.Sessions[0].Ref != renewed.Ref || list.Sessions[1].Kind != "once" {
+	if len(list.Sessions) != 2 || list.Sessions[0].Ref != renewed.Ref || list.Sessions[1].Kind != "conversation" {
 		t.Fatal(list)
 	}
 	data, err := json.Marshal(list)
@@ -78,7 +78,7 @@ func TestAuthorizationStopsWait(t *testing.T) {
 			if q.Status != "waiting" {
 				t.Fatal(q)
 			}
-			w := Request{Op: "wait", ID: q.ID, Agent: "test", Session: session, Wait: time.Hour}
+			w := Request{Op: "wait", ID: q.ID, Agent: "test", Session: session, Grant: grant, Wait: time.Hour}
 			if got := h.Do(ctx, w); got.Code != "AUTH_EXPIRED" || got.Content != "" {
 				t.Fatal(got)
 			}
@@ -215,5 +215,132 @@ func TestRevokeByRef(t *testing.T) {
 	}
 	if st := h.Do(ctx, Request{Op: "status"}); st.Waiting != 1 || st.AuthorizedSessions != 1 {
 		t.Fatal(st)
+	}
+}
+
+func TestOwnerConversation(t *testing.T) {
+	for _, session := range []string{"default", "stable"} {
+		t.Run(session, func(t *testing.T) {
+			ctx := context.Background()
+			prompts := 0
+			h := New(Demo{io.Discard}, "owner", false, func(context.Context, string, string) *Result { prompts++; return nil })
+			r := Request{Op: "authorize", Agent: "terminal", Session: session}
+			auth := h.Do(ctx, r)
+			if auth.Status != "authorized" || (auth.Grant != "") != (session == "default") {
+				t.Fatal(auth)
+			}
+			r.Grant = auth.Grant
+			var previous string
+			for i, content := range []string{"修复问题", "结束测试后发结果", "结束"} {
+				q := r
+				q.Op, q.Text, q.Timeout = "ask", "review", time.Hour
+				res := h.Do(ctx, q)
+				if res.Status != "waiting" || res.ID == previous || res.Grant != "" {
+					t.Fatal(res)
+				}
+				rows := h.Do(ctx, Request{Op: "sessions"}).Sessions
+				if len(rows) != 1 || rows[0].Waiting != 1 || rows[0].Ref != auth.Ref || !rows[0].ExpiresAt.Equal(auth.ExpiresAt) {
+					t.Fatal(rows)
+				}
+				w := r
+				w.Op, w.ID = "wait", res.ID
+				if previous != "" {
+					h.Receive(Event{"late", "local", previous, "owner", "old"})
+					h.Receive(Event{"first", "local", res.ID, "owner", "duplicate"})
+				}
+				h.Receive(Event{NewID(), "local", res.ID, "other", "结束"})
+				if got := h.Do(ctx, w); got.Status != "waiting" {
+					t.Fatal(got)
+				}
+				event := NewID()
+				if i == 0 {
+					event = "first"
+				}
+				h.Receive(Event{event, "local", res.ID, "owner", content})
+				reply := h.Do(ctx, w)
+				if reply.Status != "replied" || reply.Content != content || reply.Ended != (i == 2) || reply.Grant != "" {
+					t.Fatal(reply)
+				}
+				if replay := h.Do(ctx, w); replay.Status != "consumed" || replay.Content != "" {
+					t.Fatal(replay)
+				}
+				previous = res.ID
+			}
+			if prompts != 1 {
+				t.Fatal(prompts)
+			}
+			r.Op = "status"
+			if status := h.Do(ctx, r); *status.Authorized != (session == "stable") {
+				t.Fatal(status)
+			}
+		})
+	}
+}
+
+func TestConversationIsolationAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []string{"cancel", "revoke", "ref", "disconnect", "timeout", "between", "wake"} {
+		t.Run(end, func(t *testing.T) {
+			h := New(Demo{io.Discard}, "owner", false, accepted)
+			auth := h.Do(ctx, Request{Op: "authorize", Agent: "agent"})
+			a := Request{Agent: "agent", Grant: auth.Grant, Op: "ask", Text: "one", Timeout: time.Minute}
+			b := a
+			b.Grant = authorize(t, h, b.Agent, "")
+			first, second := h.Do(ctx, a), h.Do(ctx, b)
+			if first.Status != "waiting" || second.Status != "waiting" || a.Grant == b.Grant {
+				t.Fatal(first, second)
+			}
+			h.Receive(Event{"evt", "local", first.ID, "owner", "ok"})
+			for _, op := range []string{"request_status", "cancel", "wait"} {
+				for _, grant := range []string{"", b.Grant} {
+					if got := h.Do(ctx, Request{Op: op, Agent: a.Agent, ID: first.ID, Grant: grant}); got.Code != "UNKNOWN_REQUEST" || got.Content != "" {
+						t.Fatal(got)
+					}
+				}
+			}
+			switch end {
+			case "cancel":
+				h.Do(ctx, Request{Op: "cancel", ID: first.ID, Agent: a.Agent, Grant: a.Grant})
+			case "revoke":
+				h.Do(ctx, Request{Op: "revoke", Agent: a.Agent, Grant: a.Grant})
+			case "ref":
+				h.Do(ctx, Request{Op: "revoke", Ref: auth.Ref})
+			case "disconnect", "timeout":
+				h.mu.Lock()
+				p := h.requests[first.ID]
+				when := p.reconnectBy
+				if end == "timeout" {
+					when = p.until
+				}
+				p.expire(when)
+				h.mu.Unlock()
+			case "wake":
+				h.mu.Lock()
+				h.requests[first.ID].reconnectBy = time.Now().Add(-time.Minute)
+				h.mu.Unlock()
+				status := h.Do(ctx, Request{Op: "status", Agent: a.Agent, Grant: a.Grant})
+				if *status.Authorized || status.AuthorizedSessions != 1 || status.Waiting != 1 {
+					t.Fatal(status)
+				}
+			case "between":
+				w := Request{Agent: a.Agent, Grant: a.Grant, Op: "wait", ID: first.ID}
+				if got := h.Do(ctx, w); got.Content != "ok" {
+					t.Fatal(got)
+				}
+				if got := h.Do(ctx, Request{Op: "cancel", Grant: a.Grant, Agent: a.Agent}); got.Status != "cancelled" {
+					t.Fatal(got)
+				}
+			}
+			if got := h.Do(ctx, a); got.Code != "UNKNOWN_GRANT" {
+				t.Fatal(got)
+			}
+			if got := h.Do(ctx, Request{Op: "wait", ID: first.ID, Agent: a.Agent, Grant: a.Grant}); got.Content != "" {
+				t.Fatal(got)
+			}
+			h.Receive(Event{"other", "local", second.ID, "owner", "keep"})
+			if got := h.Do(ctx, Request{Op: "wait", ID: second.ID, Agent: b.Agent, Grant: b.Grant}); got.Content != "keep" {
+				t.Fatal(got)
+			}
+		})
 	}
 }

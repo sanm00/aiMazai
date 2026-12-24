@@ -91,6 +91,7 @@ func TestProofScopedToRequestAndService(t *testing.T) {
 		func(x *bridge.Request) { x.Agent = "other" },
 		func(x *bridge.Request) { x.Op = "cancel" },
 		func(x *bridge.Request) { x.Session = "other" },
+		func(x *bridge.Request) { x.Grant = "grant_abc" },
 	} {
 		other := r
 		change(&other)

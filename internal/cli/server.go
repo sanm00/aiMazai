@@ -144,10 +144,21 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 			cancel()
 			return
 		}
+		if needsProof(req) && !hmac.Equal(req.Proof, proof(key, req)) {
+			json.NewEncoder(w).Encode(bridge.Error("RESUME_DENIED"))
+			log.event("resume", "RESUME_DENIED", "", req.Agent)
+			return
+		}
 		switch req.Op {
-		case "ask_prepared", "ask_timed":
+		case "ask_prepared", "ask_timed", "ask_conversation":
 			req.Op = "ask"
 		case "authorize_timed":
+			if req.Session == "default" || req.Session == "" {
+				json.NewEncoder(w).Encode(bridge.Error("UNKNOWN_COMMAND"))
+				return
+			}
+			req.Op = "authorize"
+		case "authorize_conversation":
 			req.Op = "authorize"
 		case "revoke_ref":
 			req.Op = "revoke"
@@ -157,11 +168,6 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		}
 		if req.Op == "ask" && req.Timeout == 0 {
 			req.Timeout = timeout
-		}
-		if needsProof(req) && !hmac.Equal(req.Proof, proof(key, req)) {
-			json.NewEncoder(w).Encode(bridge.Error("RESUME_DENIED"))
-			log.event("resume", "RESUME_DENIED", "", req.Agent)
-			return
 		}
 		result := h.Do(r.Context(), req)
 		switch req.Op {

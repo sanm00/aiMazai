@@ -87,14 +87,14 @@ func TestFileAskParentAndFailures(t *testing.T) {
 		t.Fatal(got)
 	}
 	ch.failPrompt = true
-	if got := h.Do(ctx, ask); got.Code != "SEND_UNCONFIRMED" || !got.FileSent || got.ID != "" {
+	if got := h.Do(ctx, ask); got.Code != "SEND_UNCONFIRMED" || got.Delivery != "partial" || !got.FileSent || got.ID != "" {
 		t.Fatal(got)
 	}
 	if got := h.Do(ctx, Request{Op: "status"}); got.Waiting != 0 {
 		t.Fatal(got)
 	}
 	ch.onFile = func() { h.Do(ctx, Request{Op: "revoke", All: true}) }
-	if got := h.Do(ctx, ask); got.Status != "cancelled" || !got.FileSent || len(ch.texts) != 2 {
+	if got := h.Do(ctx, ask); got.Status != "cancelled" || got.Delivery != "partial" || !got.FileSent || len(ch.texts) != 2 {
 		t.Fatal("prompt after cancellation", got)
 	}
 }

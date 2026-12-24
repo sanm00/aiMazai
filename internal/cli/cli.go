@@ -21,15 +21,15 @@ const usage = `AI 马仔 · Mazai
 
 快速开始
   init [--via 渠道]            初始化配置，在本机确认身份
-  status                     查看服务、渠道和当前会话
+  status [请求编号]            查看服务和会话，或只读查看一次提问
   config                     查看脱敏配置
   doctor [--via 渠道]          预检环境和账号，不发送消息
 
 消息交互
   send --to 收件人 "正文"      给同事用本人身份，给自己用机器人身份
   send --to 收件人 --file 路径  常见图片直接展示，其他文件作为附件
-  ask "正文"                  通知本人，授权有效时等待引用回复
-  cancel [请求编号]            取消指定等待，或当前会话唯一的等待
+  ask "正文"                  仅向本人提问一轮，多轮交互复用授权
+  cancel [请求编号]            取消等待，或用 --grant 结束临时对话
 
 渠道管理
   channels                   查看绑定与监听状态
@@ -121,8 +121,9 @@ func (c *command) parse(args []string, input io.Reader) error {
 		f.StringVar(&c.To, "to", "", "收件人姓名、企业邮箱或 me")
 		f.StringVar(&c.Department, "department", "", "部门关键词，仅用于同事消歧")
 	}
-	if c.Op == "ask" || c.Op == "revoke" {
-		f.StringVar(&c.Grant, "grant", "", "auth 返回的一次性授权编号")
+	switch c.Op {
+	case "ask", "wait", "cancel", "status", "revoke":
+		f.StringVar(&c.Grant, "grant", "", "无稳定会话时，沿用本次 auth 返回的临时对话编号")
 	}
 	if c.Op == "authorize" {
 		f.BoolVar(&c.Renew, "renew", false, "本机确认稳定会话续期")
@@ -174,7 +175,7 @@ func (c *command) parse(args []string, input io.Reader) error {
 				c.Session = session()
 			}
 		}
-		if !bridge.SessionName.MatchString(c.Session) {
+		if !bridge.SessionName.MatchString(c.Session) || (c.Grant != "" && c.Session != "default") {
 			return bad
 		}
 	}
@@ -212,11 +213,14 @@ func (c *command) parse(args []string, input io.Reader) error {
 			return c.readText(strings.NewReader(f.Arg(0)))
 		}
 		return bad
-	case "wait", "cancel":
+	case "wait", "cancel", "status":
 		if f.NArg() > 1 || (f.NArg() == 0 && c.Op == "wait") || (f.NArg() == 1 && f.Arg(0) == "") {
 			return bad
 		}
 		c.ID = f.Arg(0)
+		if c.Op == "status" && c.ID != "" {
+			c.Op = "request_status"
+		}
 	default:
 		if f.NArg() != 0 {
 			return bad
@@ -227,13 +231,13 @@ func (c *command) parse(args []string, input io.Reader) error {
 
 var examples = map[string]string{
 	"init": "init [--via feishu]", "doctor": "doctor [--via feishu]", "config": "config [--json]",
-	"status": "status [--agent codex]", "channels": "channels [add|remove|set-default 渠道] [--json]",
+	"status": "status [--agent 名称] [--session 会话] [req_...] （查看进度，不领取回复）", "channels": "channels [add|remove|set-default 渠道] [--json]",
 	"logs": "logs [-n 50] [-f] [--agent codex]", "session": "session", "sessions": "sessions [--json]", "stop": "stop （停止整个服务）",
 	"send": `send --to me "检查完成"  或  mazai send --to 张三 --file review.md`,
 	"ask": `ask "是否继续？"  或  mazai ask --agent codex --json --stdin
-仅发送给本人。未授权时只通知。请在任务开始时运行 mazai auth。`,
+仅发送给本人。任务开始时运行 mazai auth。若返回 grant_id，每轮沿用 --grant。`,
 	"authorize": "auth [--renew] [--agent codex] （兼容 authorize）",
-	"revoke":    "revoke [--ref 短编号 | --grant 一次性编号 | --all]",
+	"revoke":    "revoke [--ref 短编号 | --grant 临时对话编号 | --all]",
 	"wait":      "wait [--wait 5m] req_...", "cancel": "cancel [req_...] （可选 Hook 使用 cancel --hook）",
 }
 
@@ -353,7 +357,8 @@ func (c command) execute(ctx context.Context, dir, version string) error {
 	}
 	r := c.Request
 	path := filepath.Join(dir, "bridge.sock")
-	if r.Op == "send" || r.Op == "ask" || r.Op == "authorize" {
+	// Temporary grants only exist in the original service.
+	if r.Op == "send" || r.Op == "authorize" || (r.Op == "ask" && r.Grant == "") {
 		if err := ensureService(ctx, dir, r); err != nil {
 			return err
 		}
@@ -384,7 +389,7 @@ func (c command) execute(ctx context.Context, dir, version string) error {
 		} else {
 			fmt.Fprintln(os.Stderr, "等待引用回复", res.ID)
 		}
-		r.Op, r.ID, r.Text, r.Grant, r.Via = "wait", res.ID, "", "", res.Channel
+		r.Op, r.ID, r.Text, r.Via = "wait", res.ID, "", res.Channel
 		res, err = call(ctx, path, r)
 	}
 	// Never turn a signal before the ask receipt into a session-wide

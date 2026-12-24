@@ -145,7 +145,8 @@ var messages = map[string]string{
 	"ASK_DENIED":             "本机已拒绝授权",
 	"ASK_TIMEOUT":            "本机授权超时",
 	"ASK_PROMPT_UNAVAILABLE": "无法显示本机授权弹窗",
-	"UNKNOWN_GRANT":          "一次性授权无效或已使用",
+	"UNKNOWN_GRANT":          "临时对话不存在、已结束或已过期",
+	"ASK_IN_PROGRESS":        "已有提问或授权正在进行，请勿重复发起",
 	"RESUME_DENIED":          "无法接续等待，请检查服务和请求编号",
 	"SESSION_REQUIRED":       "需要稳定的会话标识",
 	"REQUEST_ID_REQUIRED":    "请指定请求编号",
@@ -173,6 +174,9 @@ func (c command) printResult(dir, version string, res bridge.Result) error {
 		if res.Message == "" {
 			res.Message = "操作失败，请检查参数、服务和授权状态"
 		}
+		if res.Delivery == "uncertain" && res.Code != "SEND_UNCONFIRMED" {
+			res.Message += "。发送结果未知，请先核实，勿直接重发"
+		}
 		if res.FileSent {
 			res.Message = media + "已发送，请勿重复发送。" + res.Message
 		}
@@ -194,6 +198,20 @@ func (c command) printResult(dir, version string, res bridge.Result) error {
 	if res.Demo {
 		fmt.Print("[离线演示] ")
 	}
+	if c.Op == "request_status" {
+		fmt.Println("请求       ", res.ID)
+		if res.Deadline != nil {
+			fmt.Println("回复截止   ", res.Deadline.Format(time.RFC3339))
+			if res.ReconnectUntil != nil {
+				fmt.Println("接续截止   ", res.ReconnectUntil.Format(time.RFC3339))
+			} else {
+				fmt.Println("等待进程    已连接")
+			}
+		}
+	}
+	if res.Delivery == "uncertain" {
+		fmt.Println("发送结果未知，请先核实，勿直接重发")
+	}
 	if res.FileSent && (res.Status == "cancelled" || res.Status == "expired") {
 		fmt.Print(media + "已发送，等待")
 	}
@@ -205,7 +223,7 @@ func (c command) printResult(dir, version string, res bridge.Result) error {
 		}
 		fmt.Println()
 		if res.Grant != "" {
-			fmt.Println("完成时使用 mazai ask --grant", res.Grant, "指定本次授权")
+			fmt.Println("本次对话的提问、接续、查询与取消均加 --grant", res.Grant, "，请勿分享")
 		}
 	case "sent":
 		if res.FileSent {
@@ -220,8 +238,17 @@ func (c command) printResult(dir, version string, res bridge.Result) error {
 		}
 	case "replied":
 		fmt.Println(safeText(res.Content))
+		if res.Ended {
+			fmt.Println("对话已结束")
+		}
+	case "reply_ready":
+		fmt.Println("已收到回复，尚未领取")
 	case "waiting":
-		fmt.Println("等待中，请在 30 秒内接续  mazai wait", res.ID)
+		if c.Op == "request_status" {
+			fmt.Println("等待本人引用回复")
+		} else {
+			fmt.Println("等待中，请在 30 秒内接续  mazai wait", res.ID)
+		}
 	case "cancelled":
 		fmt.Println("已取消")
 	case "revoked":

@@ -68,7 +68,7 @@ def demo(env):
         return request(env, "ask", "--via", "demo", "--wait", "0", "ok?")["request_id"]
 
     def status(key):
-        return request(env, "wait", "--wait", "0", key)["status"]
+        return request(env, "status", key)["status"]
 
     with service(env, command="demo") as (_, console):
         assert request(env, "auth", "--json", "--via", "demo")["channel"] == "demo"
@@ -88,7 +88,20 @@ def demo(env):
         assert request(env, "status")["pending_requests"] == 1
         assert request(env, "stop", "--session", "trial", code=2)["code"] == "INVALID_ARGUMENT"
         assert request(env, "ask", "--to", "other", "blocked", code=2)["code"] == "ASK_SELF_ONLY"
+        snapshot = request(env, "status", key)
+        assert snapshot["status"] == "waiting" and snapshot["delivery"] == "confirmed"
+        assert snapshot["deadline"] and snapshot["reconnect_until"]
+        assert request(env, "status", "--agent", "other", key, code=1)["code"] == "UNKNOWN_REQUEST"
         console(f"reply {key} 继续工作")
+        for _ in range(40):
+            ready = request(env, "status", key)
+            if ready["status"] == "reply_ready":
+                break
+            time.sleep(.025)
+        assert ready["status"] == "reply_ready" and "content" not in ready
+        assert ready["reconnect_until"] == snapshot["reconnect_until"]
+        display = client(env, "status", "--json=false", key)
+        assert "已收到回复" in display and "继续工作" not in display
         assert request(env, "wait", "--wait", "2s", key)["content"] == "继续工作"
         assert status(key) == "consumed"
 
@@ -115,9 +128,64 @@ def demo(env):
                 assert status(key) == "cancelled"
         key = ask()
 
+    assert request(env, "status", key, code=1)["code"] == "SERVICE_OFFLINE"
     with service(env):
+        assert request(env, "status", key, code=1)["code"] == "UNKNOWN_REQUEST"
         assert request(env, "wait", key, code=1)["code"] == "UNKNOWN_REQUEST"
     print("Demo passed: send, reply, consume, hook, expiry, SIGINT, restart", flush=True)
+
+
+def conversation(env):
+    plain = {k: v for k, v in env.items() if k != "CODEX_THREAD_ID"}
+    args = ("--agent", "terminal", "--via", "demo")
+    with service(plain, command="demo") as (_, console):
+        auth = request(plain, "auth", *args)
+        token = auth["grant_id"]
+        scope = (*args, "--grant", token)
+        assert request(plain, "status", *scope)["ask_authorized"]
+        wrong_channel = ("--agent", "terminal", "--via", "feishu", "--grant", token)
+        assert request(plain, "ask", *wrong_channel, "blocked", code=1)["code"] == "CHANNEL_UNAVAILABLE"
+        first = request(plain, "ask", *scope, "--wait", "0", "review")
+        key = first["request_id"]
+        assert "grant_id" not in first
+        assert request(plain, "ask", *scope, "duplicate", code=1)["code"] == "ASK_IN_PROGRESS"
+        assert request(plain, "wait", *args, key, code=1)["code"] == "UNKNOWN_REQUEST"
+        assert request(plain, "status", *scope, key)["status"] == "waiting"
+        rows = request(plain, "sessions")
+        assert len(rows) == 1 and rows[0]["kind"] == "conversation" and rows[0]["waiting"] == 1
+        assert token not in json.dumps(rows)
+        console(f"reply {key} fix")
+        reply = request(plain, "wait", *scope, "--wait", "2s", key)
+        assert reply["content"] == "fix" and "grant_id" not in reply
+        assert request(plain, "status", *scope)["expires_at"] == auth["expires_at"]
+        report = Path(plain["HOME"]) / "report.md"
+        report.write_text("result")
+        with terminal(plain, "ask", *scope, "--file", str(report)) as (proc, _):
+            receipt = json.loads(proc.stderr.readline())
+            assert receipt["file_sent"] and receipt["request_id"] != key
+            console(f"reply {key} ignore")
+            console(f"reply {receipt['request_id']} 结束")
+            final = json.loads(proc.communicate(timeout=4)[0])
+            assert final["ended"] and final["content"] == "结束"
+        assert request(plain, "sessions") == []
+        assert request(plain, "ask", *scope, "blocked", code=1)["code"] == "UNKNOWN_GRANT"
+        assert request(plain, "ask", *scope, "--to", "Sam", "blocked", code=2)["code"] == "ASK_SELF_ONLY"
+        token2 = request(plain, "auth", *args)["grant_id"]
+        assert token2 != token
+        assert request(plain, "cancel", *args, "--grant", token2)["status"] == "cancelled"
+        assert request(plain, "sessions") == []
+        limited = request(plain, "auth", *args)["grant_id"]
+        short = (*args, "--grant", limited)
+        expired = request(plain, "ask", *short, "--timeout", "100ms", "expire")
+        assert expired["status"] == "expired"
+        assert request(plain, "ask", *short, "old", code=1)["code"] == "UNKNOWN_GRANT"
+        log = client(plain, "logs", "-n", "100")
+        assert token not in log and token2 not in log
+        active = request(plain, "auth", *args)["grant_id"]
+    assert request(plain, "ask", *args, "--grant", active, "offline", code=1)["code"] == "SERVICE_OFFLINE"
+    with service(plain, command="demo"):
+        assert request(plain, "ask", *args, "--grant", active, "old", code=1)["code"] == "UNKNOWN_GRANT"
+    print("Conversation passed: multiple turns, owner-only, expiry, end, cancel, restart", flush=True)
 
 
 def parallel(env):
@@ -149,7 +217,7 @@ def parallel(env):
         # Direct socket requests must obey the same recipient policy as the CLI.
         for override in (dict(To="Sam"), dict(Department="sales")):
             assert direct(Op="ask", Text="private-question", **override)["code"] == "ASK_SELF_ONLY"
-        for op in ("cancel", "wait"):
+        for op in ("cancel", "wait", "request_status"):
             assert direct(Op=op, ID=ids[0])["code"] == "RESUME_DENIED"
         assert request(plain, "cancel", "--agent", "cursor", code=1)["code"] == "REQUEST_ID_REQUIRED"
         assert request(plain, "cancel", "--agent", "opencode", ids[0], code=1)["code"] == "UNKNOWN_REQUEST"
@@ -254,7 +322,8 @@ def files(env, home):
         failure = request(env, *command, code=1)
         (home / marker).unlink()
         assert failure["code"] == expected
-        assert set(failure) == {"status", "code", "channel", "message"}, failure
+        assert failure["delivery"] == ("uncertain" if expected == "SEND_UNCONFIRMED" else "failed")
+        assert set(failure) == {"status", "code", "channel", "message", "delivery"}, failure
         start, end = request(env, "logs", "--json", "--agent", "codex", "-n", "2")
         assert "state=start ref=" in start and f"state={expected} ref=" in end
         assert start.split(" ref=")[1] == end.split(" ref=")[1].split()[0]
@@ -355,7 +424,7 @@ def feishu(env, home):
     # or a listener, even when it has to start the service itself.
     try:
         sent = request(env, "ask", "--agent", "codex", "--via", "feishu", "done")
-        assert sent == {"status": "sent", "notification_only": True, "channel":"feishu"}, sent
+        assert sent == {"status": "sent", "delivery": "confirmed", "notification_only": True, "channel":"feishu"}, sent
         assert not (home / "listener").exists()
         assert request(env, "status")["ask_authorized"] is False
         assert (home / "sends").read_text().count("sent") == 4
@@ -449,6 +518,7 @@ if __name__ == "__main__":
         assert client(env, "--version").startswith("mazai ")
         assert not (Path(tmp) / ".mazai").exists()
         demo(env)
+        conversation(env)
         parallel(env)
         lifecycle(env)
         feishu(env, Path(tmp))

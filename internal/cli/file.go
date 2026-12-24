@@ -81,7 +81,7 @@ func readRequest(w http.ResponseWriter, r *http.Request, req *bridge.Request) bo
 	case "/file":
 		meta, err := base64.RawStdEncoding.DecodeString(r.Header.Get(fileHeader))
 		if err != nil || len(meta) > 128<<10 || json.Unmarshal(meta, req) != nil ||
-			(req.Op != "send" && req.Op != "ask_timed") || req.Text != "" || req.File == nil ||
+			(req.Op != "send" && req.Op != "ask_timed" && req.Op != "ask_conversation") || req.Text != "" || req.File == nil ||
 			r.ContentLength <= 0 || r.ContentLength > bridge.FileLimit {
 			return false
 		}

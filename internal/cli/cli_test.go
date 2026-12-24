@@ -120,7 +120,7 @@ func TestParseAuthorize(t *testing.T) {
 	if err != nil || r.Session != "review" || r.Via != "feishu" || r.Text != "" {
 		t.Fatal(r, err)
 	}
-	for _, args := range [][]string{{"revoke", "--grant="}, {"authorize", "text"}, {"authorize", "--to", "me"}, {"authorize", "--stdin"}, {"send", "--grant", "grant_x", "--to", "me", "hi"}} {
+	for _, args := range [][]string{{"revoke", "--grant="}, {"ask", "--session", "named", "--grant", "grant_x", "done"}, {"wait", "--grant", "grant_x", "req_x"}, {"authorize", "text"}, {"authorize", "--to", "me"}, {"authorize", "--stdin"}, {"send", "--grant", "grant_x", "--to", "me", "hi"}} {
 		if _, err := parse(args, nil); err == nil {
 			t.Fatal(args)
 		}

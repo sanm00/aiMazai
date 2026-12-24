@@ -89,6 +89,8 @@ test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skil
 | “Send this review to Sam” | `send` looks up the recipient and asks for clarification on ambiguous names |
 | “I’m back at my desk” | When the Skill receives local input, it cancels the corresponding wait. A [Codex hook](examples/hooks.example.json) is optional |
 
+**In development for v0.4.0** — The Skill continues the conversation with the owner by default. Reply to the latest question or send `/stop` as a reply to finish. Agents without a stable session ID reuse a temporary grant for this conversation. Messages to colleagues are always one-way. Update the CLI, service and Skill together.
+
 ### Use the CLI directly
 
 The examples below use v0.3.0. Keep the CLI and Skill versions in sync.
@@ -112,8 +114,8 @@ mazai send --agent codex --via feishu --to Sam --stdin < review.txt
 **Files and long messages** require matching CLI, service and Skill versions and file upload permission for the Feishu app. Use `mazai send --to Sam --file review.pdf` to send an attachment with its original name. The same flag automatically sends eligible PNG, JPEG, GIF, WebP, BMP and ICO files up to 10 MB as inline images. Confirmed inline deliveries include `image_sent: true` alongside `file_sent: true`. UTF-8 bodies over 16 KiB are automatically sent unchanged as `message.md`. The current maximum is 30 MB. For an authorized `ask --file review.md`, reply to the separate text prompt. A result with `file_sent: true` confirms file delivery even if the prompt failed. Never resend automatically.
 
 - `auth`, `send` and `ask` start the background service on demand. The Skill chooses a command based on your intent. A direct `send --to me` always delivers a one-way notification.
-- `ask` only contacts the bound owner and rejects `--to` and `--department`. Only `auth` requests approval. Stable sessions reuse it. Other agents receive a single-use ID per task. No `MAZAI_SESSION` is needed.
-- **Completion never prompts for approval.** Without a valid grant, `ask` sends a one-way notification or the file alone. It returns `sent` with `notification_only: true`. Do not resend.
+- `ask` only contacts the bound owner and rejects `--to` and `--department`. Only `auth` requests approval. Stable sessions reuse it. In v0.3.0, other agents receive a single-use ID per task. In the development build, pass the same `--grant` to each `ask`, `wait`, `status` and `cancel` within one conversation. No `MAZAI_SESSION` is needed.
+- **Completion never prompts for approval.** With no `--grant` and no active approval, `ask` sends a one-way notification or the file alone. It returns `sent` with `notification_only: true`. Do not resend.
 - Each question has a separate ID. After a disconnect or a timed wait segment, resume within 30 seconds with `mazai wait --agent codex req_...`. To cancel one question, use `mazai cancel --agent codex req_...`. Substitute the actual ID and retain the agent and session identifiers.
 - Use **Reply** on the original bot message in the same direct chat. A new standalone message will not reach the waiting agent.
 
@@ -144,6 +146,8 @@ reply req_... Yes, fix it
 Terminal B prints JSON containing `"demo":true`, `"status":"replied"` and `"content":"Yes, fix it"`. Enter `quit` in A to exit. Use sample data because the demo prints message bodies.
 
 ## Service and logs
+
+**In development for v0.4.0** — Run `mazai status --agent cursor req_...` in the original session to check a question without claiming its reply. Use the original agent and request ID. This command requires a matching development build of the CLI and service.
 
 Before upgrading, let pending requests finish, run `mazai stop`, and update the CLI and Skill together.
 

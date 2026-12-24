@@ -2,6 +2,8 @@
 
 欢迎改进文档、复现问题或实现新的 IM 渠道。请先阅读[使用手册](docs/usage.md)与[模块说明](docs/development.md)。
 
+本仓库只维护通用 CLI、本地服务、共享 Skill 和 IM 渠道适配器。宿主原生插件及其专用会话接续逻辑放在独立项目中。详见[项目范围](docs/development.md#项目范围)。
+
 ## 报告问题
 
 - 请附上 macOS、芯片架构、Go 和 Mazai 版本。涉及飞书时再附 lark-cli 版本。
@@ -19,5 +21,7 @@
 项目使用 [MIT 许可证](LICENSE)。请仅提交你有权贡献的内容。
 
 ## English
+
+This repository maintains the shared CLI, local service, Skill and IM adapters. Develop native agent plugins and host-specific session resumption in separate projects.
 
 Use the offline demo and synthetic messages to reproduce problems. Remove personal data, credentials and private repository details. For sensitive reports see [SECURITY.md](SECURITY.md). Keep each PR focused, include a regression test for behavior changes, and update the docs and changelog as needed. Run `make fmt` and `make check` on macOS and describe any untested paths. Tests must work without live Feishu credentials.

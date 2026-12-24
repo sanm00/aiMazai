@@ -89,6 +89,8 @@ test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skil
 | 把审查结果发给张三 | `send` 查找同事并单向发送。遇到重名时先让你选择 |
 | 我回到电脑前了 | Skill 收到本地指令后优先取消对应等待。可选用 [Codex Hook](docs/usage.md#可选的-codex-hook) |
 
+**v0.4.0 开发版** 的 Skill 默认和本人[多轮沟通](docs/usage.md#本人多轮沟通)。每轮引用最新提问回复，发“结束”收尾。没有稳定会话 ID 的 Agent 也能使用。给其他人始终单向发送。请同步更新 CLI、服务和 Skill。
+
 ### 直接使用 CLI
 
 以下示例适用于 v0.3.0。CLI 和 Skill 请使用同一版本。
@@ -120,8 +122,8 @@ mazai ask --agent codex --file review.md
 以上命令会真实发送。正文超过 16 KiB 会原样转成 `message.md`。`--file` 会把符合条件的 PNG、JPEG、GIF、WebP、BMP 和 ICO 作为图片消息直接展示。其他文件保留原名作为附件发送。图片上限为 10 MB，附件上限为 30 MB。使用文件提问时，请引用文件后面的**文字提示**回复。[发送限制和失败处理](docs/usage.md#文件与长正文)
 
 - `auth`、`send` 和 `ask` 按需启动后台服务。直接调用 `send --to me` 只发一次。Skill 根据用户意图选择命令。
-- `ask` 只发给绑定的本人，不接受 `--to` 或 `--department`。只有 `auth` 会申请交互授权。稳定会话复用授权。没有稳定 ID 时每个任务使用一次性编号，无需配置 `MAZAI_SESSION`。
-- **完成时不会弹窗。** 缺少有效授权时，`ask` 只发送单向通知或文件，返回 `sent` 和 `notification_only: true`。无需补发。
+- `ask` 只发给绑定的本人，不接受 `--to` 或 `--department`。只有 `auth` 会申请交互授权。稳定会话复用授权。没有稳定 ID 时，v0.3.0 使用一次性编号，开发版使用限时对话编号，无需配置 `MAZAI_SESSION`。
+- **完成时不会弹窗。** 未传 `--grant` 且缺少有效授权时，`ask` 只发送单向通知或文件，返回 `sent` 和 `notification_only: true`。无需补发。
 - 每个问题都有独立编号。意外断线或分段等待结束后，30 秒内可用 `mazai wait --agent codex req_...` 接续。用 `mazai cancel --agent codex req_...` 取消指定问题。请替换实际编号，并沿用原来的 Agent 和会话标识。
 - 只有本人在原单聊中**引用原消息**的文本才会交给等待中的 Agent。直接另发一条消息不会生效。
 
@@ -152,6 +154,8 @@ reply req_... 继续修复
 终端 B 返回含有 `"demo":true`、`"status":"replied"` 和 `"content":"继续修复"` 的 JSON。在终端 A 输入 `quit` 退出。演示会打印正文，请只用测试内容。
 
 ## 服务与日志
+
+**v0.4.0 开发版** 新增 `mazai status --agent cursor req_...`，可以在原会话[查看提问进度](docs/usage.md#查询提问进度)，不会取走回复。请替换为实际 Agent 和请求编号。v0.3.0 安装包尚不包含此功能。
 
 升级前请先让需要保留的等待结束，用 `mazai stop` 停止旧服务，再更新 CLI 和 Skill。
 
