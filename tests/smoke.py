@@ -70,6 +70,7 @@ def demo(env):
         return request(env, "wait", "--wait", "0", key)["status"]
 
     with service(env) as (_, console):
+        assert request(env, "authorize", "--via", "demo")["status"] == "authorized"
         for recipient in ("张三", "me"):
             sent = request(env, "send", "--to", recipient, "--stdin", data="审查结果")
             assert sent["demo"] and sent["status"] == "sent" and "request_id" not in sent
@@ -225,6 +226,22 @@ def feishu(env, home):
         assert request(env, "send", "--session", "default", "--to", "me", "test")["status"] == "sent"
         assert not (home / "listener").exists()
 
+    # A fresh service has lost all grants. Completion must never start a dialog
+    # or a listener, even when it has to start the service itself.
+    try:
+        sent = request(env, "ask", "--agent", "codex", "--via", "feishu", "done")
+        assert sent == {"status": "sent", "notification_only": True}, sent
+        assert not (home / "listener").exists()
+        assert request(env, "status")["ask_authorized"] is False
+        assert (home / "sends").read_text().count("sent") == 3
+        assert "agent=codex event=ask state=notification_only" in client(env, "logs")
+    finally:
+        assert request(env, "stop")["status"] == "stopped"
+    for _ in range(100):
+        if not (home / ".mazai/bridge.sock").exists():
+            break
+        time.sleep(.02)
+
     # Cold starts race on a single socket. Check exactly one send per invocation.
     try:
         plain = {k: v for k, v in env.items() if k != "CODEX_THREAD_ID"}
@@ -233,7 +250,7 @@ def feishu(env, home):
         assert all(r["status"] == "sent" for r in results)
         assert request(env, "status")["status"] == "running"
         assert not (home / "listener").exists()
-        assert (home / "sends").read_text().count("sent") == 6
+        assert (home / "sends").read_text().count("sent") == 7
     finally:
         assert request(env, "stop")["status"] == "stopped"
     for _ in range(100):

@@ -18,8 +18,14 @@ import (
 func call(parent context.Context, path string, r bridge.Request) (bridge.Result, error) {
 	var res bridge.Result
 	limit := r.Wait + 35*time.Second
-	if r.Op == "ask" {
-		limit = 135 * time.Second // local dialog + subscription + send
+	switch r.Op {
+	case "authorize":
+		limit = 105 * time.Second // local dialog + subscription
+	case "ask":
+		// A v0.1.0 service prompts on "ask". Use a distinct wire operation
+		// even if the daemon changes between the status probe and delivery.
+		r.Op = "ask_prepared"
+		limit = 35 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()

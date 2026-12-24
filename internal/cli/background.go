@@ -16,7 +16,7 @@ import (
 )
 
 var errOffline = errors.New("马仔服务未运行")
-var errLegacy = errors.New("检测到旧版服务，请在原终端输入 quit，退出后再试")
+var errLegacy = errors.New("旧版服务不支持提前授权，请确认没有待处理的等待后运行 mazai stop，再用新版客户端启动")
 
 // Probe without sending any user content. Only a missing or stale socket
 // permits startup. A broken connection after POST never causes a replay.

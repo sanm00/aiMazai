@@ -1,5 +1,6 @@
 # Mazai · AI 马仔
 
+[![GitHub Release](https://img.shields.io/github/v/release/sanm00/aiMazai?logo=github)](https://github.com/sanm00/aiMazai/releases/latest)
 [![macOS CI](https://github.com/sanm00/aiMazai/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sanm00/aiMazai/actions/workflows/ci.yml)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![macOS](https://img.shields.io/badge/platform-macOS-24292F?logo=apple&logoColor=white)](docs/development.md)
@@ -9,52 +10,161 @@
 
 [简体中文](README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-Mazai connects a running local agent on macOS to Feishu. Share a PR review with a colleague, or ask yourself a question and return the quoted reply to the waiting agent. The Go CLI handles recipient lookup and message routing. The optional [Skill](skills/mazai/SKILL.md) defaults to `ask` for notifications to you. Reply by quoting the message in Feishu. Notifications to colleagues and explicit one-way requests use `send`.
+Mazai connects a running agent on your Mac to Feishu. Ask the agent to review a pull request, read the result on your phone, then reply to the bot’s message to continue the same task. You can also send the review directly to a colleague.
 
-- `send` delivers a single text message. Ambiguous names require clarification.
-- `ask` sends a question only to the locally bound owner. Quote that specific message when replying.
-- `wait` resumes waiting for the same request without sending another message.
-- `cancel` discards a pending request or an unread reply.
+**[Download for macOS](https://github.com/sanm00/aiMazai/releases/latest)** · [Install](#install-the-release) · [Connect Feishu](#connect-feishu) · [Offline demo](#offline-demo) · [Build from source](#build-from-source)
 
-Mazai does not execute incoming text or create or resume agent sessions. Your agent must remain available. Only internal Feishu direct messages are supported today.
+## Prerequisites
+
+| Use case | What you need |
+| --- | --- |
+| Install the release or try the offline demo | An Apple Silicon or Intel Mac. No Go, Git or Feishu account required |
+| Send or receive Feishu messages | **Install [Lark CLI (`lark-cli`)](https://github.com/larksuite/cli#installation--quick-start) separately and sign in.** Mazai was tested with version 1.0.101 |
+| Continue a task from your phone | A bot with direct messaging permissions and the `im.message.receive_v1` event subscription. Keep the local agent running and able to invoke `mazai` |
+| Look up a colleague by name or work email | A user identity under the same Feishu app with directory search access. The bot must be able to message that colleague |
+
+Mazai supports plain-text direct messages within your organization. It does not create or wake agent sessions or execute incoming messages.
+
+## Install the release
+
+Download **one archive** for your Mac and the [SHA-256 checksums](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-SHA256SUMS) into the same folder. You can check your chip under Apple menu → About This Mac.
+
+| Chip | v0.2.0 download |
+| --- | --- |
+| Apple Silicon (M series) | [mazai-v0.2.0-darwin-arm64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-arm64.tar.gz) |
+| Intel | [mazai-v0.2.0-darwin-amd64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-amd64.tar.gz) |
+
+Open a terminal in that folder. The commands select the archive for the terminal’s architecture, verify it and install Mazai in `~/.local/bin`. Use a native terminal on Apple Silicon. The v0.2.0 binaries have no Apple Developer ID signature or Apple notarization.
+
+```sh
+(
+  set -eu
+  arch=$(uname -m)
+  if [ "$arch" = x86_64 ]; then arch=amd64; fi
+  pkg="mazai-v0.2.0-darwin-$arch"
+  awk -v file="$pkg.tar.gz" '$2 == file' mazai-v0.2.0-SHA256SUMS | shasum -a 256 -c -
+  tar -xzf "$pkg.tar.gz"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$pkg/mazai" "$HOME/.local/bin/mazai"
+)
+```
+
+After the checksum reports `OK` and installation succeeds, check the path and version. You should see `mazai v0.2.0`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v mazai
+mazai --version
+```
+
+The export applies to the current terminal. For zsh, add the export line to `~/.zshrc` to keep it for new shells. If you use a desktop agent, check that it can find both `mazai` and `lark-cli`. To try Mazai without signing in, jump to the [offline demo](#offline-demo).
+
+## Connect Feishu
+
+1. Follow the [official Lark CLI guide](https://github.com/larksuite/cli#installation--quick-start) to install, configure and sign in. Reuse an existing setup if available. Let Lark CLI manage credentials. Keep secrets out of chat and Mazai configuration files.
+2. Exit any foreground demo with `quit`. For the first binding, run these commands in a local terminal. Verify the app and account before typing `yes`.
+
+   ```sh
+   lark-cli --version
+   mazai init
+   ```
+
+3. `init` runs preflight checks. If already bound, run `mazai doctor` to check the account and prerequisites for search, sending and subscriptions. These checks do not deliver messages or guarantee delivery.
+
+### Connect your agent
+
+> **Upgrading from v0.1.0** Let pending requests finish, then run `mazai stop`. Replace the previous CLI and Skill with the v0.2.0 copies and reload the Skill. Your account stays bound. The service starts on demand.
+
+The archive includes the [Mazai Skill](skills/mazai/SKILL.md). For Codex, run these commands from the **extracted folder** or the repository root, then reload the Skill. Existing copies are skipped. Review and update them separately when upgrading.
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skills/"
+```
+
+| Ask your agent | What happens |
+| --- | --- |
+| “Tell me on Feishu when you finish” | Approve on your Mac before work begins. When the result arrives, select **Reply** on the original message |
+| “Notify me, no need to wait” | `send --to me` sends a one-way update |
+| “Send this review to Sam” | `send` looks up the recipient and asks for clarification on ambiguous names |
+| “I’m back at my desk” | When the Skill receives local input, it cancels the corresponding wait. A [Codex hook](examples/hooks.example.json) is optional |
+
+### Use the CLI directly
+
+To continue the task from your phone, run this command in the same Codex session before starting work. It requests local approval without sending anything.
+
+```sh
+mazai authorize --agent codex --via feishu
+```
+
+Wait for `authorized` before leaving your Mac. If the result contains a `grant_id`, pass its value to `ask` with `--grant`. Skip approval for one-way messages.
+
+**These examples send real messages.** Run only the one you intend to send when the work is done. Replace `codex` with the calling agent’s label.
+
+```sh
+mazai ask --agent codex --via feishu "Review complete."
+mazai send --agent codex --via feishu --to me "Review complete. No reply needed."
+mazai send --agent codex --via feishu --to Sam --stdin < review.txt
+```
+
+- `authorize`, `send` and `ask` start the background service on demand. The Skill chooses a command based on your intent. A direct `send --to me` always delivers a one-way notification.
+- `ask` only contacts the bound owner and rejects `--to` and `--department`. Only `authorize` requests approval. Stable sessions reuse it. Other agents receive a single-use ID per task. No `MAZAI_SESSION` is needed.
+- **Completion never prompts for approval.** Without a valid grant, `ask` sends a single notification explaining that replies will be ignored. It returns `sent` with `notification_only: true`. Do not resend.
+- Each question has a separate ID. After a disconnect or a timed wait segment, resume within 30 seconds with `mazai wait --agent codex req_...`. To cancel one question, use `mazai cancel --agent codex req_...`. Substitute the actual ID and retain the agent and session identifiers.
+- Use **Reply** on the original bot message in the same direct chat. A new standalone message will not reach the waiting agent.
+
+**[Security](SECURITY.md)** After binding, processes running as your macOS user can send messages or impersonate agent and session labels. Replies may enter a cloud model’s context. Keep local approval for sensitive actions enabled.
 
 ## Offline demo
 
-Use macOS and Go 1.23 or later. No Feishu login or third-party Go packages are required for this demo. From the project root, start the foreground service in terminal A.
+Open two terminals with `mazai` on the PATH. Demo and live services cannot run simultaneously. If a service is running, finish any pending requests before running `mazai stop`.
+
+In **terminal A**, start the demo and leave it running.
 
 ```sh
-go build -o mazai .
-./mazai serve
+mazai serve
 ```
 
-In terminal B, run the following command. The explicit demo channel prevents delivery to a live service.
+In **terminal B**, ask a simulated question. The explicit `--via demo` prevents sending it to Feishu.
 
 ```sh
-./mazai ask --via demo --wait 2m "Review complete. Fix the failing test?"
+mazai ask --agent terminal --via demo --wait 2m "Review complete. Fix the failing test?"
 ```
 
-In terminal A, type `reply req_... Yes, fix it`, replacing `req_...` with the printed request ID. Terminal B receives JSON with `"demo":true` and `"status":"replied"`. If the command returned `waiting`, reconnect within 30 seconds using `./mazai wait --via demo req_...` to retrieve the reply. Type `quit` in A to exit.
+In **terminal A**, replace `req_...` with the displayed ID and enter the full line.
 
-## Use Feishu
+```text
+reply req_... Yes, fix it
+```
 
-1. Exit the demo or an older foreground service with `quit`. Sign in with lark-cli and configure bot direct messages and the message event subscription.
-2. Run `make install` and put `mazai` on the agent's PATH. Run `mazai init` once in a local terminal to confirm your app and account. Existing bindings still work.
-3. Copy the [Skill](skills/mazai/SKILL.md) into your agent's skills directory to use natural language. No hook is required.
+Terminal B prints JSON containing `"demo":true`, `"status":"replied"` and `"content":"Yes, fix it"`. Enter `quit` in A to exit. Use sample data because the demo prints message bodies.
 
-By default, the CLI stays connected until a reply, cancellation or expiry. Ctrl+C requests immediate cancellation. After an unexpected disconnect or the end of a `--wait` segment, resume with `mazai wait req_...` within 30 seconds. Otherwise the service cancels the request and discards unread replies. The Skill cancels when it receives local input. The optional [Codex hook](examples/hooks.example.json) helps if the host keeps the CLI running and queues local input.
+## Service and logs
 
-Both `send` and `ask` start the background service on demand. **Sending requires no session approval.** Only the bound owner can receive an `ask`. Use `send` for colleagues. Codex supplies its thread ID automatically. A stable session needs approval once. Hosts without an ID can ask with separate approval for every request. No environment variable is required. Denial or a 60-second timeout prevents delivery.
+| Command | Purpose |
+| --- | --- |
+| `mazai authorize --agent codex` | Request or reuse approval before starting a task |
+| `mazai status --agent codex` | Check the service and current session approval |
+| `mazai logs` / `mazai logs -n 100` | Show the last 50 lines or a specified count |
+| `mazai logs -f` | Follow new service events |
+| `mazai revoke --agent codex` | Revoke approval and cancel pending requests for the current stable session |
+| `mazai stop` | Clear pending requests and grants, retaining the account binding |
 
-Use `mazai status` to check approval, `mazai cancel req_...` to discard a specific pending question, or `mazai revoke` to withdraw the session's grant. `mazai stop` clears all in-memory grants and pending requests. The account binding survives.
+Local data lives in `~/.mazai/`. Logs include the agent label, operation, result and a short reference. They omit bodies, recipients, full IDs and credentials. The Skill must pass `--agent`. Unrecognized direct CLI callers appear as `unknown`. See the [user guide in Chinese](docs/usage.md).
 
-**Use a trusted OS account.** After binding, other processes running as you can send text and impersonate session names. Keep local approvals for sensitive operations enabled. Replies may enter a cloud model's context.
+## Build from source
 
-## Service logs and concurrent requests
+For a source build, install Git and Go 1.23 or newer, then run these commands.
 
-Each question gets an independent ID, even within one session. Use `mazai wait req_...` to resume it. Codex is detected automatically. Other hosts can pass a label such as `--agent cursor` after the subcommand. Repeat that label on wait and cancel. Keep IDs local. Hosts sharing a macOS user are in the same trust boundary.
+```sh
+git clone https://github.com/sanm00/aiMazai.git
+cd aiMazai
+go install .
+gobin="$(go env GOBIN)"
+export PATH="${gobin:-$(go env GOPATH)/bin}:$PATH"
+mazai --version
+```
 
-Run `mazai logs` for the latest 50 lines or `mazai logs -n 100 -f` to follow events. Logs include the agent label (or `unknown`), operation, state and a short reference. They omit bodies, recipients, full request IDs and credentials.
+From the repository root, `make install` runs `go install -trimpath .`. Local builds report `mazai dev` by default. The module name is `mazai`, so remote `go install …@latest` using the GitHub repository path is unsupported. For a versioned binary, [install the release](#install-the-release).
 
-## Development
-
-Run `make check` with Go, Make, Python 3 and a working macOS C toolchain. Tests use simulated Feishu events. See the [user guide](docs/usage.md) and [development guide](docs/development.md) in Chinese. Report security issues privately as described in [SECURITY.md](SECURITY.md).
+Run `make check` with Make, Python 3 and the macOS C toolchain. Tests simulate Feishu. [Development guide](docs/development.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

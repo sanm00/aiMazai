@@ -1,5 +1,6 @@
 # AI 马仔 · Mazai
 
+[![GitHub Release](https://img.shields.io/github/v/release/sanm00/aiMazai?logo=github)](https://github.com/sanm00/aiMazai/releases/latest)
 [![macOS CI](https://github.com/sanm00/aiMazai/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sanm00/aiMazai/actions/workflows/ci.yml)
 [![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![macOS](https://img.shields.io/badge/platform-macOS-24292F?logo=apple&logoColor=white)](docs/development.md)
@@ -9,81 +10,161 @@
 
 [English](README.en.md) · [使用手册](docs/usage.md) · [参与贡献](CONTRIBUTING.md) · [安全说明](SECURITY.md)
 
-Mazai 让本地 Agent 把工作结果发到飞书，也能把你在手机上的引用回复交回正在等待的会话。它在 Mac 上运行，包括一个 Go 命令行程序和一份可选的 [Agent Skill](skills/mazai/SKILL.md)。
+在 Mac 上让 Agent 审查 PR，出门后在飞书上看结果。引用机器人的消息回复“继续修复”，原来的 Agent 会话就能接着处理。你也可以让它把审查结论单独发给同事。
 
-| 你对 Agent 说 | Mazai 做什么 |
+**[下载 macOS 正式版](https://github.com/sanm00/aiMazai/releases/latest)** · [安装](#安装正式版) · [接入飞书](#接入飞书) · [离线演示](#离线演示) · [源码安装](#源码安装)
+
+## 前提条件
+
+| 使用场景 | 需要准备 |
 | --- | --- |
-| 把这次 PR 审查结果发给张三 | `send` 查询收件人并发送，遇到重名先让你选择 |
-| 做完让马仔告诉我 | Skill 默认用 `ask` 通知本人，等待你在飞书引用原消息回复 |
-| 只通知我，不用等回复 | `send --to me` 单向发送后结束 |
-| 我回到电脑前了 | `cancel` 取消等待。默认由 CLI 和 Skill 处理接管，无需 Hook |
+| 安装正式版、离线演示 | 一台 Apple Silicon 或 Intel Mac。无需 Go、Git 或飞书账号 |
+| 真实收发飞书消息 | **安装并登录 [飞书 CLI（lark-cli）](https://github.com/larksuite/cli#installation--quick-start)**。Mazai 不包含它，已验证版本为 1.0.101 |
+| 收到回复后继续工作 | 飞书机器人有单聊收发权限，订阅了 `im.message.receive_v1`。原 Agent 会话保持运行并能调用 `mazai` |
+| 按姓名或企业邮箱发给同事 | 同一飞书应用下的用户身份和通讯录搜索权限。机器人必须能向目标用户发送消息 |
 
-当前支持 macOS 和飞书企业内单聊纯文本。Agent 需要保持运行并能调用命令。Mazai 不创建会话、不唤醒已退出的 Agent，也不执行收到的文本。
+目前支持飞书企业内部单聊纯文本。Mazai 不创建或唤醒 Agent 会话，也不会自动执行收到的文本。
 
-## 先试一次离线对话
+## 安装正式版
 
-从源码构建需要 Go 1.23 或更高版本。运行时只用 Go 标准库。离线模式无需飞书账号或 lark-cli。
+下载与你的 Mac 匹配的 **一个压缩包** 和 [SHA-256 校验文件](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-SHA256SUMS)，保存在同一目录。可以在苹果菜单的“关于本机”查看芯片型号。
 
-在项目根目录打开两个终端。**终端 A** 启动服务，保持前台运行。
+| Mac 芯片 | v0.2.0 下载 |
+| --- | --- |
+| Apple Silicon（M 系列） | [mazai-v0.2.0-darwin-arm64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-arm64.tar.gz) |
+| Intel | [mazai-v0.2.0-darwin-amd64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-amd64.tar.gz) |
 
-```sh
-go build -o mazai .
-./mazai serve
-```
-
-**终端 B** 模拟 Agent。显式指定 `demo` 可以防止示例误发到真实渠道。
+在两份文件所在目录打开终端。下面的命令按当前终端架构选择压缩包，校验通过后安装到 `~/.local/bin`。Apple Silicon 请使用原生终端。v0.2.0 未使用 Apple Developer ID 签名，也未提交 Apple 公证。
 
 ```sh
-./mazai send --via demo --to 张三 "PR #123 建议补充异常测试"
-./mazai ask --via demo --wait 2m "审查完成，是否继续修复？"
+(
+  set -eu
+  arch=$(uname -m)
+  if [ "$arch" = x86_64 ]; then arch=amd64; fi
+  pkg="mazai-v0.2.0-darwin-$arch"
+  awk -v file="$pkg.tar.gz" '$2 == file' mazai-v0.2.0-SHA256SUMS | shasum -a 256 -c -
+  tar -xzf "$pkg.tar.gz"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$pkg/mazai" "$HOME/.local/bin/mazai"
+)
 ```
 
-在 **终端 A** 找到问题对应的 `req_...` 编号，替换下面的示例编号并输入整行。
+看到压缩包校验结果为 `OK` 且安装无报错后，检查命令路径和版本。预期输出包含 `mazai v0.2.0`。
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v mazai
+mazai --version
+```
+
+`export` 只对当前终端生效。使用 zsh 时，可将这行配置加入 `~/.zshrc`。如果使用桌面 Agent，请在宿主中确认它也能找到 `mazai` 和 `lark-cli`。想先试用，可直接跳到[离线演示](#离线演示)。
+
+## 接入飞书
+
+1. 按[飞书 CLI 官方指南](https://github.com/larksuite/cli#installation--quick-start)完成安装、应用配置和登录。已有配置可复用。凭据由飞书 CLI 管理，不要在聊天或 Mazai 配置中填写密钥。
+2. 如果正在运行离线演示，在演示终端输入 `quit`。首次绑定时，在本机终端执行以下命令，核对应用和本人账号后输入 `yes`。
+
+   ```sh
+   lark-cli --version
+   mazai init
+   ```
+
+3. `init` 会自动预检。已绑定时可单独运行 `mazai doctor` 检查登录、查人、发送和订阅的前置条件。预检不会发送消息，也不能保证真实消息送达。
+
+### 让 Agent 调用马仔
+
+> **从 v0.1.0 升级** 请等现有等待结束，再执行 `mazai stop`。用 v0.2.0 的 CLI 和 Skill 替换旧副本，重新加载 Skill。账号绑定会保留，服务将在下次使用时自动启动。
+
+发行包已包含 [Mazai Skill](skills/mazai/SKILL.md)。以 Codex 为例，在**解压后的目录**或源码根目录执行下列命令，复制后重新加载 Skill。已有同名目录时命令会跳过复制，升级时请核对并更新已有副本。
+
+```sh
+mkdir -p "$HOME/.agents/skills"
+test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skills/"
+```
+
+| 你对 Agent 说 | 接下来会发生什么 |
+| --- | --- |
+| 做完让马仔告诉我 | 开始前在 Mac 授权，完成时自动通知。对原消息选择“回复”，输入下一步指令 |
+| 只通知我，不用等回复 | `send --to me` 单向发送，Agent 不等待 |
+| 把审查结果发给张三 | `send` 查找同事并单向发送。遇到重名时先让你选择 |
+| 我回到电脑前了 | Skill 收到本地指令后优先取消对应等待。可选用 [Codex Hook](docs/usage.md#可选的-codex-hook) |
+
+### 直接使用 CLI
+
+需要在手机上继续任务时，在同一个 Codex 会话中先执行以下命令。它只申请交互权限，不发消息。
+
+```sh
+mazai authorize --agent codex --via feishu
+```
+
+确认返回 `authorized` 后再离开电脑。若返回 `grant_id`，请在完成时给 `ask` 加上 `--grant 实际编号`。单向发送可直接跳过授权。
+
+**下列命令会真实发送消息。** 完成任务后按需选一条。将 `codex` 换成实际发起方名称。
+
+```sh
+mazai ask --agent codex --via feishu "检查完成。"
+mazai send --agent codex --via feishu --to me "检查完成，无需回复。"
+mazai send --agent codex --via feishu --to 张三 --stdin < review.txt
+```
+
+- `authorize`、`send` 和 `ask` 按需启动后台服务。直接调用 `send --to me` 只发一次。Skill 根据用户意图选择命令。
+- `ask` 只发给绑定的本人，不接受 `--to` 或 `--department`。只有 `authorize` 会申请交互授权。稳定会话复用授权。没有稳定 ID 时每个任务使用一次性编号，无需配置 `MAZAI_SESSION`。
+- **完成时不会弹窗。** 缺少有效授权时，`ask` 仅发一条标明无法接收回复的通知，返回 `sent` 和 `notification_only: true`。无需补发。
+- 每个问题都有独立编号。意外断线或分段等待结束后，30 秒内可用 `mazai wait --agent codex req_...` 接续。用 `mazai cancel --agent codex req_...` 取消指定问题。请替换实际编号，并沿用原来的 Agent 和会话标识。
+- 只有本人在原单聊中**引用原消息**的文本才会交给等待中的 Agent。直接另发一条消息不会生效。
+
+**[安全边界](SECURITY.md)** 绑定后，同一 macOS 用户下可调用 Mazai 的进程都能单向发送消息，也可能冒用 Agent 和会话标识。回复可能进入云端模型。请保留宿主对敏感操作的本地审批。
+
+## 离线演示
+
+无需登录飞书。打开两个能运行 `mazai` 的终端。演示和真实服务不能同时运行。若已有服务，先确认没有需要保留的等待，再运行 `mazai stop`。
+
+**终端 A** 启动演示并保持运行。
+
+```sh
+mazai serve
+```
+
+**终端 B** 发起模拟提问。`--via demo` 可防止误发到飞书。
+
+```sh
+mazai ask --agent terminal --via demo --wait 2m "审查完成，是否继续修复？"
+```
+
+在**终端 A** 用屏幕上的实际编号替换 `req_...`，输入整行。
 
 ```text
 reply req_... 继续修复
 ```
 
-终端 B 将收到以下形式的结果。演示会在本机打印正文，请只用测试内容。
+终端 B 返回含有 `"demo":true`、`"status":"replied"` 和 `"content":"继续修复"` 的 JSON。在终端 A 输入 `quit` 退出。演示会打印正文，请只用测试内容。
 
-```json
-{"demo":true,"status":"replied","request_id":"req_...","content":"继续修复"}
-```
+## 服务与日志
 
-如果两分钟后终端 B 返回 `waiting`，请在 30 秒内用 `./mazai wait --via demo req_...` 接续，无需重发。在终端 A 输入 `quit` 退出。
+| 命令 | 作用 |
+| --- | --- |
+| `mazai authorize --agent codex` | 在任务开始时申请或复用授权 |
+| `mazai status --agent codex` | 查看服务和当前会话的授权状态 |
+| `mazai logs` / `mazai logs -n 100` | 查看最近 50 行或指定行数 |
+| `mazai logs -f` | 持续跟踪服务日志 |
+| `mazai revoke --agent codex` | 撤销当前稳定会话授权，同时取消其等待 |
+| `mazai stop` | 停止服务，清空等待和内存授权，保留账号绑定 |
 
-## 接入飞书
+本地数据位于 `~/.mazai/`。日志记录 Agent 标签、操作、结果和短编号，省略正文、收件人、完整请求编号及凭据。Skill 应显式传入 `--agent`。直接调用 CLI 时未识别的来源显示为 `unknown`。[参数、日志与故障排查](docs/usage.md)
 
-1. 退出演示或旧版前台服务（输入 `quit`）。本机安装并登录 lark-cli，准备机器人单聊和消息订阅权限。
-2. 运行 `make install`，确保 Agent 能找到 `mazai`。首次在本机终端运行 `mazai init`，核对应用与本人账号后输入 `yes`。已有绑定可跳过初始化。
-3. 将 [Skill](docs/usage.md#agent-与本地接管) 复制到 Agent 的技能目录。之后直接告诉 Agent “把审查结果发给张三”或“做完让马仔告诉我”。
+## 源码安装
 
-`send` 和 `ask` 按需启动后台服务。**单向发送无需会话授权**。`ask` 只发给绑定的本人，不接受收件人或部门参数。给他人发消息请用 `send`。Codex 自动提供会话 ID，首次 `ask` 在 Mac 弹窗确认。没有稳定 ID 的 Agent 也能直接使用，每次提问单独确认。拒绝或 60 秒未确认都不会发送。无需配置 `MAZAI_SESSION`。
-
-默认情况下，CLI 持续等待回复。Ctrl+C 会尝试立即取消。CLI 意外断线或分段等待结束后，有 30 秒可用原编号接续。Skill 收到本地新指令时会先取消等待。若宿主仍让 CLI 运行且暂未把新指令交给 Agent，可选用 [Hook](examples/hooks.example.json) 及时接管。
-
-同一会话可以同时等待多个问题。每次提问都有独立编号，用 `mazai wait req_...` 接续，用 `mazai cancel req_...` 取消指定请求。使用 `--agent` 时，后续命令沿用相同名称。用 `mazai status` 查看授权，`mazai revoke` 撤销稳定会话的授权。`mazai stop` 退出服务并清空所有授权。只有账号绑定会保留。
-
-**[安全边界](SECURITY.md)** 绑定后，同一 macOS 用户下能调用 Mazai 的进程都可发送正文，也可能冒用会话名。请保留宿主对敏感操作的审批。
-
-## 查看服务日志
+仅在需要从源码构建时使用。安装 Git 和 Go 1.23+ 后执行以下命令。
 
 ```sh
-mazai logs           # 最近 50 行
-mazai logs -n 100    # 最近 100 行
-mazai logs -f        # 持续跟踪
+git clone https://github.com/sanm00/aiMazai.git
+cd aiMazai
+go install .
+gobin="$(go env GOBIN)"
+export PATH="${gobin:-$(go env GOPATH)/bin}:$PATH"
+mazai --version
 ```
 
-日志包含发起请求的 Agent、操作、结果与短编号。Codex 自动识别，其他宿主可在子命令后加 `--agent cursor` 等名称。未识别时显示 `unknown`。日志不记录消息正文、收件人、完整请求编号或凭据。详见[使用手册](docs/usage.md#服务日志)。
+`make install` 在源码根目录调用 `go install -trimpath .`。源码构建默认显示 `mazai dev`。当前模块名为 `mazai`，不支持用 GitHub 仓库路径执行远程 `go install …@latest`。需要正式版时请使用上方的[发行包](#安装正式版)。
 
-## 开发
-
-```sh
-make check
-```
-
-执行格式检查、静态检查、竞态测试和基于模拟 lark-cli 的端到端测试。后者还需要 Python 3 和本机 Unix 套接字权限，无需真实飞书凭据。
-
-- [使用手册](docs/usage.md) 包含参数、配置目录、超时、错误处理与重启行为。
-- [开发指南](docs/development.md) 介绍模块边界、新增 IM 适配器和本地打包。
-- [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [MIT 许可证](LICENSE)
+开发检查使用 `make check`，另需 Make、Python 3 和 macOS C 工具链。测试使用模拟飞书。[开发指南](docs/development.md) · [变更记录](CHANGELOG.md) · [MIT 许可证](LICENSE)

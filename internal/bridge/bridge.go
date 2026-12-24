@@ -34,9 +34,9 @@ type Subscriber interface {
 type IdentityVerifier interface{ Verify(context.Context) error }
 
 type Request struct {
-	Op, Via, Agent, Session, Project, To, Department, Text, ID string
-	Timeout, Wait                                              time.Duration
-	Proof                                                      []byte `json:"proof,omitempty"`
+	Op, Via, Agent, Session, Project, To, Department, Text, ID, Grant string
+	Timeout, Wait                                                     time.Duration
+	Proof                                                             []byte `json:"proof,omitempty"`
 }
 
 const reconnectGrace = 30 * time.Second
@@ -46,6 +46,8 @@ const reconnectGrace = 30 * time.Second
 const AskSelfOnly = "ASK_SELF_ONLY"
 
 type Result struct {
+	Grant            string      `json:"grant_id,omitempty"`
+	NotificationOnly bool        `json:"notification_only,omitempty"`
 	RequestScoped    bool        `json:"request_scoped,omitempty"`
 	ReconnectSeconds int         `json:"reconnect_seconds,omitempty"`
 	Authorized       *bool       `json:"ask_authorized,omitempty"`
@@ -60,12 +62,14 @@ type Result struct {
 }
 
 func Error(code string) *Result { return &Result{Status: "error", Code: code} }
-func NewID() string {
+func NewID() string             { return "req_" + randomID() }
+
+func randomID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(err)
 	}
-	return "req_" + hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 type pending struct {
@@ -144,6 +148,11 @@ type ApproveAsk func(ctx context.Context, session, project string) *Result
 // LogEvent receives only fixed event names, states and a local identifier.
 type LogEvent func(event, state, id, agent string)
 
+type singleGrant struct {
+	agent string
+	until time.Time
+}
+
 type Hub struct {
 	Log       LogEvent // set before serving requests
 	approve   ApproveAsk
@@ -153,6 +162,7 @@ type Hub struct {
 	demo      bool
 	mu        sync.Mutex
 	enabled   map[string]bool
+	single    map[string]singleGrant
 	requests  map[string]*pending
 	seen      map[string]time.Time
 }
@@ -161,6 +171,7 @@ func New(ch Channel, owner string, demo bool, approve ApproveAsk) *Hub {
 	return &Hub{channel: ch, owner: owner, demo: demo, approve: approve,
 		prompting: make(map[string]context.CancelFunc),
 		enabled:   make(map[string]bool),
+		single:    make(map[string]singleGrant),
 		requests:  make(map[string]*pending), seen: make(map[string]time.Time)}
 }
 
@@ -183,9 +194,15 @@ func (h *Hub) revoke(session string) {
 }
 
 // Called with mu held. Never block cancellation or other sessions on the GUI.
-func (h *Hub) authorizeAsk(ctx context.Context, r Request, id string) *Result {
+func (h *Hub) authorize(ctx context.Context, r Request) *Result {
+	if r.To != "" || r.Department != "" || r.Text != "" || r.Grant != "" {
+		return Error("INVALID_AUTHORIZATION")
+	}
+	if _, ok := h.channel.(Subscriber); !ok {
+		return Error("ASK_UNSUPPORTED")
+	}
 	if h.demo || h.enabled[r.scope()] {
-		return nil
+		return &Result{Status: "authorized"}
 	}
 	// Anonymous approvals are scoped to this invocation. Never create a
 	// reusable "default" grant, even while another dialog is open.
@@ -199,8 +216,10 @@ func (h *Hub) authorizeAsk(ctx context.Context, r Request, id string) *Result {
 	promptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	label := r.Agent + " / " + r.Session
+	var grant string
 	if anonymous {
-		label = "一次性请求 " + r.Agent + " / " + id[4:12]
+		grant = randomID()
+		label = "一次性请求 " + r.Agent + " / " + grant[:8]
 	} else {
 		h.prompting[r.scope()] = cancel
 	}
@@ -216,13 +235,31 @@ func (h *Hub) authorizeAsk(ctx context.Context, r Request, id string) *Result {
 	if problem != nil {
 		return problem
 	}
-	if !anonymous {
+	result := &Result{Status: "authorized"}
+	if anonymous {
+		result.Grant = "grant_" + grant
+		h.single[result.Grant] = singleGrant{r.Agent, time.Now().Add(24 * time.Hour)}
+	} else {
 		h.enabled[r.scope()] = true
 	}
-	if h.Log != nil {
-		h.Log("approval", "allowed", id, r.Agent)
+	return result
+}
+
+// Check and consume a one-shot grant under the same lock as request creation.
+// A missing or expired grant cannot create a reply route.
+func (h *Hub) takeApproval(r Request) bool {
+	if h.demo {
+		return true
 	}
-	return nil
+	if r.Session != "default" {
+		return r.Grant == "" && h.enabled[r.scope()]
+	}
+	g, ok := h.single[r.Grant]
+	if !ok || g.agent != r.Agent {
+		return false
+	}
+	delete(h.single, r.Grant)
+	return time.Now().Before(g.until)
 }
 
 func (p *pending) cancel() {
@@ -263,6 +300,11 @@ func (h *Hub) cancelSingle(session string) *Result {
 func (h *Hub) Prune(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for key, g := range h.single {
+		if !now.Before(g.until) {
+			delete(h.single, key)
+		}
+	}
 	for k, t := range h.seen {
 		if now.After(t) {
 			delete(h.seen, k)
@@ -341,7 +383,16 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	case "status":
 		allowed := h.enabled[r.scope()]
 		return &Result{Status: "running", RequestScoped: true, Agent: r.Agent, Session: r.Session, Authorized: &allowed, ReconnectSeconds: int(reconnectGrace / time.Second)}
+	case "authorize":
+		return h.authorize(ctx, r)
 	case "revoke":
+		if r.Grant != "" {
+			if r.Session != "default" || h.single[r.Grant].agent != r.Agent {
+				return Error("UNKNOWN_GRANT")
+			}
+			delete(h.single, r.Grant)
+			return &Result{Status: "revoked"}
+		}
 		if r.Session == "default" {
 			return Error("SESSION_REQUIRED")
 		}
@@ -357,6 +408,9 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			defer func() {
 				if result != nil {
 					state := result.Status
+					if result.NotificationOnly {
+						state = "notification_only"
+					}
 					if result.Code != "" {
 						state = result.Code
 					}
@@ -365,6 +419,7 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			}()
 		}
 		var target Target
+		interactive := false
 		if r.Op == "ask" {
 			if r.To != "" || r.Department != "" {
 				return Error(AskSelfOnly)
@@ -375,8 +430,11 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			if r.Timeout <= 0 || r.Timeout > 24*time.Hour {
 				return Error("INVALID_ASK")
 			}
-			if problem := h.authorizeAsk(ctx, r, id); problem != nil {
-				return problem
+			interactive = h.takeApproval(r)
+			if interactive {
+				r.Text += "\n\n请引用本条消息回复下一步。"
+			} else {
+				r.Text += "\n\n仅通知：远程交互未授权或已失效，回复不会交给 Agent。"
 			}
 			target = Target{Name: "me"}
 		} else {
@@ -386,7 +444,7 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			target = Target{Name: r.To, Department: r.Department}
 		}
 		var p *pending
-		if r.Op == "ask" {
+		if interactive {
 			p = &pending{id: id, session: r.scope(), agent: r.Agent, until: time.Now().Add(r.Timeout), state: "waiting", changed: make(chan struct{}), log: h.Log}
 			h.requests[id] = p
 			ctx, p.abort = context.WithCancel(ctx)
@@ -403,7 +461,7 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			return problem
 		}
 		if p == nil {
-			return &Result{Status: "sent"}
+			return &Result{Status: "sent", NotificationOnly: r.Op == "ask"}
 		}
 		if receipt.ID == "" || receipt.Chat == "" {
 			delete(h.requests, id)

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,8 +11,18 @@ import (
 
 func accepted(context.Context, string, string) *Result { return nil }
 
+func authorize(t *testing.T, h *Hub, agent, session string) string {
+	t.Helper()
+	r := h.Do(context.Background(), Request{Op: "authorize", Agent: agent, Session: session})
+	if r.Status != "authorized" {
+		t.Fatal(r)
+	}
+	return r.Grant
+}
+
 func ask(t *testing.T, h *Hub, s string) string {
 	t.Helper()
+	authorize(t, h, "", s)
 	r := h.Do(context.Background(), Request{Session: s, Op: "ask", Text: "question", Timeout: time.Hour})
 	if r.Status != "waiting" || r.ID == "" {
 		t.Fatal(r)
@@ -131,6 +142,7 @@ func TestRevokeWhileSending(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	done := make(chan *Result, 1)
+	authorize(t, h, "", "one")
 	go func() { done <- h.Do(ctx, Request{Op: "ask", Session: "one", Text: "ok?", Timeout: time.Hour}) }()
 	select {
 	case <-ch.started:
@@ -281,7 +293,11 @@ func TestAnonymousAndNamedGrants(t *testing.T) {
 	prompts := 0
 	h := New(Demo{io.Discard}, "me", false, func(context.Context, string, string) *Result { prompts++; return nil })
 	do := func(agent, session, op, id string) *Result {
-		return h.Do(context.Background(), Request{Op: op, Agent: agent, Session: session, ID: id, Text: "question", Timeout: time.Hour})
+		var grant string
+		if op == "ask" {
+			grant = authorize(t, h, agent, session)
+		}
+		return h.Do(context.Background(), Request{Op: op, Agent: agent, Session: session, ID: id, Grant: grant, Text: "question", Timeout: time.Hour})
 	}
 	one := do("cursor", "", "ask", "")
 	two := do("cursor", "", "ask", "")
@@ -342,7 +358,8 @@ func TestConcurrentAnonymousEarlyReplies(t *testing.T) {
 	h := New(ch, "me", false, accepted)
 	results := make(chan *Result, 2)
 	for range 2 {
-		go func() { results <- h.Do(ctx, Request{Op: "ask", Timeout: time.Minute, Text: "test"}) }()
+		grant := authorize(t, h, "", "")
+		go func() { results <- h.Do(ctx, Request{Op: "ask", Grant: grant, Timeout: time.Minute, Text: "test"}) }()
 	}
 	for range 2 {
 		select {
@@ -365,10 +382,12 @@ func TestConcurrentAnonymousEarlyReplies(t *testing.T) {
 type targetRecorder struct {
 	Demo
 	targets []Target
+	texts   []string
 }
 
-func (c *targetRecorder) Send(_ context.Context, target Target, _ string, id string) (Receipt, *Result) {
+func (c *targetRecorder) Send(_ context.Context, target Target, text string, id string) (Receipt, *Result) {
 	c.targets = append(c.targets, target)
+	c.texts = append(c.texts, text)
 	return Receipt{ID: id, Chat: "local"}, nil
 }
 
@@ -394,6 +413,7 @@ func TestAskOwnerOnlyBeforeAndAfterApproval(t *testing.T) {
 		}
 	}
 	checkRejected(0)
+	authorize(t, h, q.Agent, q.Session)
 	allowed := h.Do(ctx, q)
 	if allowed.Status != "waiting" || len(ch.targets) != 1 || ch.targets[0] != (Target{Name: "me"}) {
 		t.Fatal(allowed, ch.targets)
@@ -406,5 +426,91 @@ func TestAskOwnerOnlyBeforeAndAfterApproval(t *testing.T) {
 	q.Op, q.To = "send", "Sam"
 	if result := h.Do(ctx, q); result.Status != "sent" || len(ch.targets) != 2 || ch.targets[1].Name != "Sam" || result.ID != "" {
 		t.Fatal(result, ch.targets)
+	}
+}
+
+func TestAskNotificationOnly(t *testing.T) {
+	ctx := context.Background()
+	ch := &targetRecorder{}
+	prompts := 0
+	newHub := func() *Hub {
+		return New(ch, "owner", false, func(context.Context, string, string) *Result { prompts++; return nil })
+	}
+	h := newHub()
+	q := Request{Op: "ask", Agent: "codex", Session: "one", Text: "done", Timeout: time.Hour}
+	check := func() {
+		t.Helper()
+		count := len(ch.targets)
+		n := prompts
+		r := h.Do(ctx, q)
+		if r.Status != "sent" || !r.NotificationOnly || r.ID != "" || n != prompts || len(h.requests) != 0 || len(ch.targets) != count+1 || ch.targets[count] != (Target{Name: "me"}) || !strings.Contains(ch.texts[count], "仅通知") || strings.Contains(ch.texts[count], "请引用") {
+			t.Fatalf("unexpected fallback: %+v, %v", r, ch)
+		}
+	}
+	check()
+	authorize(t, h, q.Agent, "other")
+	authorize(t, h, "cursor", q.Session)
+	check()
+	authorize(t, h, q.Agent, q.Session)
+	h.Do(ctx, Request{Op: "revoke", Agent: q.Agent, Session: q.Session})
+	check()
+	authorize(t, h, q.Agent, q.Session)
+	h = newHub()
+	check()
+}
+
+func TestSingleUseGrant(t *testing.T) {
+	ctx := context.Background()
+	ch := &targetRecorder{}
+	h := New(ch, "owner", false, accepted)
+	q := Request{Op: "ask", Agent: "cursor", Text: "done", Timeout: time.Hour}
+	next := func() string { return authorize(t, h, q.Agent, "") }
+	q.Grant = next()
+	if !strings.HasPrefix(q.Grant, "grant_") {
+		t.Fatal("missing one-shot grant")
+	}
+	wrong := q
+	wrong.Agent = "other"
+	if r := h.Do(ctx, wrong); !r.NotificationOnly {
+		t.Fatal(r)
+	}
+	wrong = q
+	wrong.To = "someone"
+	if r := h.Do(ctx, wrong); r.Code != AskSelfOnly {
+		t.Fatal(r)
+	}
+	if r := h.Do(ctx, q); r.Status != "waiting" || r.ID == "" || r.NotificationOnly || !strings.Contains(ch.texts[1], "请引用") {
+		t.Fatal(r)
+	}
+	if r := h.Do(ctx, q); !r.NotificationOnly {
+		t.Fatal("reused", r)
+	}
+	q.Grant = next()
+	if r := h.Do(ctx, Request{Op: "revoke", Agent: q.Agent, Grant: q.Grant}); r.Status != "revoked" {
+		t.Fatal(r)
+	}
+	if r := h.Do(ctx, q); !r.NotificationOnly {
+		t.Fatal("revoked", r)
+	}
+	q.Grant = next()
+	h.Prune(time.Now().Add(24 * time.Hour))
+	if r := h.Do(ctx, q); !r.NotificationOnly {
+		t.Fatal("expired", r)
+	}
+}
+
+func TestConcurrentUseOfSingleGrant(t *testing.T) {
+	h := New(Demo{io.Discard}, "owner", false, accepted)
+	q := Request{Op: "ask", Agent: "cursor", Text: "result", Timeout: time.Hour, Grant: authorize(t, h, "cursor", "")}
+	results := make(chan *Result, 2)
+	for range 2 {
+		go func() { results <- h.Do(context.Background(), q) }()
+	}
+	first, second := <-results, <-results
+	if second.Status == "waiting" {
+		first, second = second, first
+	}
+	if first.Status != "waiting" || second.Status != "sent" || !second.NotificationOnly || len(h.requests) != 1 {
+		t.Fatal(first, second)
 	}
 }

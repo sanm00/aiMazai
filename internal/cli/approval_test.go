@@ -16,7 +16,7 @@ import (
 
 // Exercise the real Feishu adapter through a fake executable, substituting
 // only the dialog function. There is no approval bypass in the built CLI.
-func TestFirstAsk(t *testing.T) {
+func TestEarlyAuthorization(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -53,8 +53,9 @@ func TestFirstAsk(t *testing.T) {
 			t.Fatal("wrong grant", s, r)
 		}
 	}
+	auth := bridge.Request{Op: "authorize", Session: "trial", Project: "review"}
 	check("trial", false)
-	if r := h.Do(ctx, ask); r.Code != "ASK_DENIED" {
+	if r := h.Do(ctx, auth); r.Code != "ASK_DENIED" {
 		t.Fatal(r)
 	}
 	for _, path := range []string{"asked", "listener"} {
@@ -63,6 +64,15 @@ func TestFirstAsk(t *testing.T) {
 		}
 	}
 	check("trial", false)
+	for range 2 {
+		if r := h.Do(ctx, auth); r.Status != "authorized" || r.Grant != "" || n != 2 {
+			t.Fatal(r, n)
+		}
+	}
+	check("trial", true)
+	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
+		t.Fatal("authorize sent a message")
+	}
 	r := h.Do(ctx, ask)
 	if r.Status != "waiting" || n != 2 {
 		t.Fatal(r, n)
@@ -78,6 +88,10 @@ func TestFirstAsk(t *testing.T) {
 	check("other", false)
 	other := ask
 	other.Session = "other"
+	auth.Session = "other"
+	if r := h.Do(ctx, auth); r.Status != "authorized" {
+		t.Fatal(r)
+	}
 	if r := h.Do(ctx, other); r.Status != "waiting" || n != 3 {
 		t.Fatal(r, n)
 	}
@@ -86,7 +100,7 @@ func TestFirstAsk(t *testing.T) {
 	}
 	check("other", true)
 	check("trial", false)
-	if r := h.Do(ctx, ask); r.Status != "waiting" || n != 4 {
+	if r := h.Do(ctx, ask); r.Status != "sent" || !r.NotificationOnly || r.ID != "" || n != 3 {
 		t.Fatal(r, n)
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "listener")); err != nil || string(data) != "started\n" {
@@ -120,7 +134,7 @@ func TestCancelPendingApproval(t *testing.T) {
 		return nil // late GUI success must not grant
 	}
 	h := newHub(ctx, ch, "owner", false, prompt, make(chan error, 1))
-	question := bridge.Request{Session: "test", Op: "ask", Text: "test", Timeout: time.Hour}
+	question := bridge.Request{Session: "test", Op: "authorize"}
 	result := make(chan *bridge.Result, 1)
 	go func() { result <- h.Do(ctx, question) }()
 	select {
@@ -147,7 +161,7 @@ func TestApprovalErrors(t *testing.T) {
 	for _, code := range []string{"ASK_TIMEOUT", "ASK_PROMPT_UNAVAILABLE", "ASK_DENIED"} {
 		ch := &channelSpy{}
 		h := bridge.New(ch, "owner", false, func(context.Context, string, string) *bridge.Result { return bridge.Error(code) })
-		r := h.Do(context.Background(), bridge.Request{Op: "ask", Session: "test", Text: "test", Timeout: time.Hour})
+		r := h.Do(context.Background(), bridge.Request{Op: "authorize", Session: "test"})
 		if r.Code != code || ch.sends.Load() != 0 {
 			t.Fatal(r)
 		}
@@ -186,13 +200,17 @@ func TestSubscriptionFailure(t *testing.T) {
 	}
 	h := newHub(ctx, ch, "owner", false, prompt, make(chan error, 1))
 	ask := bridge.Request{Op: "ask", Session: "a", Text: "test", Timeout: time.Minute}
-	if r := h.Do(ctx, ask); r.Code != "SUBSCRIPTION_FAILED" || ch.sends.Load() != 0 {
+	auth := bridge.Request{Op: "authorize", Session: "a"}
+	if r := h.Do(ctx, auth); r.Code != "SUBSCRIPTION_FAILED" || ch.sends.Load() != 0 {
 		t.Fatal(r)
 	}
 	if *h.Do(ctx, bridge.Request{Op: "status", Session: "a"}).Authorized {
 		t.Fatal("failed subscription granted access")
 	}
 	if r := h.Do(ctx, bridge.Request{Op: "send", Session: "a", Text: "hi", To: "me"}); r.Status != "sent" {
+		t.Fatal(r)
+	}
+	if r := h.Do(ctx, auth); r.Status != "authorized" {
 		t.Fatal(r)
 	}
 	if r := h.Do(ctx, ask); r.Status != "waiting" || prompts != 2 || ch.sends.Load() != 2 {

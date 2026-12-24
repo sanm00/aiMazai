@@ -103,3 +103,21 @@ func TestAskRejectsRecipientOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAuthorize(t *testing.T) {
+	t.Setenv("CODEX_THREAD_ID", "review")
+	r, err := parse([]string{"authorize", "--agent", "codex", "--via", "feishu"}, nil)
+	if err != nil || r.Session != "review" || r.Via != "feishu" || r.Text != "" {
+		t.Fatal(r, err)
+	}
+	for _, args := range [][]string{{"revoke", "--grant="}, {"authorize", "text"}, {"authorize", "--to", "me"}, {"authorize", "--stdin"}, {"send", "--grant", "grant_x", "--to", "me", "hi"}} {
+		if _, err := parse(args, nil); err == nil {
+			t.Fatal(args)
+		}
+	}
+	for _, args := range [][]string{{"ask", "--agent", "cursor", "--grant", "grant_x", "done"}, {"revoke", "--agent", "cursor", "--grant", "grant_x"}} {
+		if r, err := parse(args, nil); err != nil || r.Grant != "grant_x" || r.Session != "default" {
+			t.Fatal(r, err)
+		}
+	}
+}

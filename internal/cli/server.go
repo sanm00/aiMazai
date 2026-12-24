@@ -138,6 +138,9 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 			cancel()
 			return
 		}
+		if req.Op == "ask_prepared" {
+			req.Op = "ask"
+		}
 		if req.Op == "ask" && req.Timeout == 0 {
 			req.Timeout = timeout
 		}
@@ -148,7 +151,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		}
 		result := h.Do(r.Context(), req)
 		switch req.Op {
-		case "wait", "cancel", "revoke":
+		case "wait", "cancel", "revoke", "authorize":
 			state := result.Status
 			if result.Code != "" {
 				state = result.Code
@@ -175,7 +178,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		os.Stdout.Close()
 	} else {
 		if *live {
-			fmt.Printf("%s 已就绪，无稳定会话 ID 时逐次确认。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
+			fmt.Printf("%s 已就绪，请在任务开始时使用 mazai authorize，完成时 ask 不弹窗。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
 		} else {
 			fmt.Println("离线演示已就绪，不连接飞书。输入 reply req_... 回复内容 模拟回复，quit 退出。")
 		}

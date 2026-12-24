@@ -23,16 +23,18 @@ const usage = `AI 马仔 · mazai
   mazai serve [--live] [--config FILE]       前台模式，默认离线演示
   mazai logs [-n 50] [-f]                    查看服务日志，-f 持续跟踪
   mazai status                               查看服务与当前会话授权
-  mazai revoke                               撤销当前会话 ask 授权
+  mazai authorize                            任务开始时在本机授权，不发消息
+  mazai revoke [--grant 编号]                 撤销会话授权或未使用的一次性授权
   mazai stop                                 停止服务并清空所有会话授权
   mazai send --to 姓名 [--department 部门] "正文"
-  mazai ask [--timeout 24h] [--wait 时长] "问题"  仅限绑定的本人，不指定收件人
+  mazai ask [--grant 编号] [--timeout 24h] [--wait 时长] "结果"  只发给本人
   mazai wait [--wait 时长] req_...
   mazai cancel [req_...]                     无稳定会话或有多个等待时必须指定 ID
   mazai cancel --hook                        可选的 Codex 本地接管增强
   mazai session                              查看当前会话名
 
-初始化后 send、ask 按需启动后台服务。稳定会话首次 ask 弹窗，无会话 ID 时每次单独确认。
+初始化后 authorize、send、ask 按需启动服务。仅 authorize 弹窗，稳定会话可复用授权。
+若 authorize 返回 grant_id，完成时用 ask --grant 编号。缺少有效授权时 ask 只通知，不等回复。
 默认持续等待到回复、取消或请求过期。分段等待结束或意外断线后，请在 30 秒内用 wait 接续。
 客户端支持 --agent 名称、--session 会话名、--via 渠道。正文可用 --stdin 传入。
 无需设置环境变量。自动识别 CODEX_THREAD_ID，无稳定标识时按请求隔离。
@@ -63,6 +65,15 @@ func parse(args []string, input io.Reader) (bridge.Request, error) {
 		f.BoolVar(&stdin, "stdin", false, "从标准输入读取正文")
 		f.StringVar(&r.To, "to", "", "仅 send 支持，接收人姓名、企业邮箱或 me")
 		f.StringVar(&r.Department, "department", "", "仅 send 支持，部门关键词")
+	}
+	if r.Op == "ask" || r.Op == "revoke" {
+		f.Func("grant", "authorize 返回的一次性授权编号", func(value string) error {
+			if strings.TrimSpace(value) == "" {
+				return errors.New("一次性授权编号不能为空")
+			}
+			r.Grant = value
+			return nil
+		})
 	}
 	if r.Op == "ask" {
 		f.DurationVar(&r.Timeout, "timeout", 0, "覆盖服务端有效期，最长 24h")
@@ -137,7 +148,7 @@ func parse(args []string, input io.Reader) (bridge.Request, error) {
 		if f.NArg() == 1 && r.ID == "" {
 			return r, bad
 		}
-	case "session", "status", "revoke", "stop":
+	case "session", "status", "authorize", "revoke", "stop":
 		if f.NArg() != 0 {
 			return r, bad
 		}
@@ -214,7 +225,7 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 		return 0, nil
 	}
 	path := filepath.Join(dir, "bridge.sock")
-	if r.Op == "send" || r.Op == "ask" {
+	if r.Op == "send" || r.Op == "ask" || r.Op == "authorize" {
 		if err := ensureService(ctx, dir, r); err != nil {
 			return 1, err
 		}
@@ -227,13 +238,13 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 		res.Status = "stopped"
 		err = nil
 	}
-	if r.Op == "status" && (res.Code == "SESSION_NOT_ALLOWED" || res.Code == "UNKNOWN_COMMAND") {
+	if (r.Op == "status" && res.Code == "SESSION_NOT_ALLOWED") || res.Code == "UNKNOWN_COMMAND" {
 		return 1, errLegacy
 	}
 	if err == nil && r.Op == "ask" && res.Status == "waiting" && r.Wait > 0 {
 		// Keep stdout machine-readable and publish the recovery ID immediately.
 		json.NewEncoder(os.Stderr).Encode(res)
-		r.Op, r.ID, r.Text = "wait", res.ID, ""
+		r.Op, r.ID, r.Text, r.Grant = "wait", res.ID, "", ""
 		res, err = call(ctx, path, r)
 	}
 	// Never turn a signal before the ask receipt into a session-wide

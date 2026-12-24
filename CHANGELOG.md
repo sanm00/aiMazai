@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.2.0 (2026-12-24)
+
+### 提前授权
+
+- 对 Agent 说“做完让马仔告诉我”，Skill 会在任务开始时调用 `mazai authorize`。授权本身不发送消息。稳定会话可复用授权，没有稳定会话 ID 时使用 24 小时内有效的一次性编号。
+- 任务完成时 `ask` 不再弹窗。授权有效时，在飞书引用原消息回复即可继续。授权缺失、撤销或服务重启后，马仔仅向本人发送一条标明无法回复的通知，返回 `notification_only: true`。
+- 单向通知和向同事分享结果仍用 `send`，无需会话授权。
+
+### 从 v0.1.0 升级
+
+- 下载与 Mac 匹配的 `darwin-arm64`（Apple Silicon）或 `darwin-amd64`（Intel）压缩包，使用 `mazai-v0.2.0-SHA256SUMS` 核对 SHA-256。安装包未使用 Apple Developer ID 签名，也未提交 Apple 公证。
+- 让正在等待的请求结束，执行 `mazai stop`。替换 CLI，更新并重新加载随包提供的 Skill。用 `mazai --version` 确认版本。原有账号绑定保留，交互授权需重新确认。
+
 ## v0.1.0 (2026-12-23)
 
 首个公开版本。Mazai 让运行在 Mac 上的 Agent 把结果发到飞书，并在原会话接收你对该消息的引用回复。
