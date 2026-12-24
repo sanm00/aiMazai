@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"mazai/internal/bridge"
+	"mazai/internal/settings"
 )
 
 func homeDir() (string, error) {
@@ -71,6 +72,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 	var ch bridge.Channel = bridge.Demo{Out: os.Stdout}
 	var active account
 	timeout := 24 * time.Hour
+	ttl := bridge.DefaultAuthorizationTTL
 	owner := "local"
 	if *live {
 		if !background {
@@ -78,11 +80,11 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 				return err
 			}
 		}
-		cfg, t, err := readConfig(dir, *file)
+		cfg, t, err := settings.Read(dir, *file)
 		if err != nil {
 			return err
 		}
-		active, err = discover(parent, cfg)
+		active, err = discover(parent, cfg.Channel())
 		if err != nil {
 			return err
 		}
@@ -98,13 +100,17 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		} else if err = active.Bind(parent, dir, false, confirm(parent)); err != nil {
 			return err
 		}
-		ch, owner, timeout = active, active.Owner(), t
+		ch, owner, timeout, ttl = active, active.Owner(), t, cfg.TTL
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	fatal := make(chan error, 3)
-	h := newHub(ctx, ch, owner, !*live, confirmAsk, fatal)
-	h.Log = log.event
+	prompt := func(ctx context.Context, label, project string) *bridge.Result {
+		return confirmAsk(ctx, label, project, ch.Name(), ttl)
+	}
+	h := newHub(ctx, ch, owner, !*live, prompt, fatal)
+	h.AuthorizationTTL = ttl
+	h.Log = log.writeEvent
 	key, err := newResumeKey(dir)
 	if err != nil {
 		return err
@@ -126,7 +132,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 	}
 	srv := http.Server{ReadTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req bridge.Request
-		if r.Method != "POST" || r.URL.Path != "/" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req) != nil {
+		if !readRequest(w, r, &req) {
 			http.Error(w, "bad request", 400)
 			return
 		}
@@ -138,8 +144,16 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 			cancel()
 			return
 		}
-		if req.Op == "ask_prepared" {
+		switch req.Op {
+		case "ask_prepared", "ask_timed":
 			req.Op = "ask"
+		case "authorize_timed":
+			req.Op = "authorize"
+		case "revoke_ref":
+			req.Op = "revoke"
+		case "revoke_all":
+			req.Op = "revoke"
+			req.All = true
 		}
 		if req.Op == "ask" && req.Timeout == 0 {
 			req.Timeout = timeout
@@ -178,7 +192,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		os.Stdout.Close()
 	} else {
 		if *live {
-			fmt.Printf("%s 已就绪，请在任务开始时使用 mazai authorize，完成时 ask 不弹窗。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
+			fmt.Printf("%s 已就绪，请在任务开始时使用 mazai auth，完成时 ask 不弹窗。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
 		} else {
 			fmt.Println("离线演示已就绪，不连接飞书。输入 reply req_... 回复内容 模拟回复，quit 退出。")
 		}
@@ -252,7 +266,11 @@ func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, pro
 		if active == nil {
 			active = &subscription{make(chan struct{}), make(chan struct{})}
 			go func(s *subscription) {
-				err := ch.(bridge.Subscriber).Listen(ctx, func() { close(s.ready) }, h.Receive)
+				err := ch.(bridge.Subscriber).Listen(ctx, func() {
+					h.Listening.Store(true)
+					close(s.ready)
+				}, h.Receive)
+				h.Listening.Store(false)
 				select {
 				case <-s.ready:
 					// Losing a running subscriber invalidates outstanding asks.

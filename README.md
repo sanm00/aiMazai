@@ -21,9 +21,9 @@
 | 安装正式版、离线演示 | 一台 Apple Silicon 或 Intel Mac。无需 Go、Git 或飞书账号 |
 | 真实收发飞书消息 | **安装并登录 [飞书 CLI（lark-cli）](https://github.com/larksuite/cli#installation--quick-start)**。Mazai 不包含它，已验证版本为 1.0.101 |
 | 收到回复后继续工作 | 飞书机器人有单聊收发权限，订阅了 `im.message.receive_v1`。原 Agent 会话保持运行并能调用 `mazai` |
-| 按姓名或企业邮箱发给同事 | 同一飞书应用下的用户身份和通讯录搜索权限。机器人必须能向目标用户发送消息 |
+| 按姓名或企业邮箱发给同事 | 以你的飞书身份查人并发送，需要通讯录搜索和以用户身份发消息的权限。给自己发消息使用机器人身份 |
 
-目前支持飞书企业内部单聊纯文本。Mazai 不创建或唤醒 Agent 会话，也不会自动执行收到的文本。
+当前源码支持飞书企业内部单聊，能发送文本和文件、接收文本回复。Mazai 不创建或唤醒 Agent 会话，也不会自动执行收到的文本。
 
 ## 安装正式版
 
@@ -91,10 +91,12 @@ test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skil
 
 ### 直接使用 CLI
 
+以下示例使用 v0.3.0 源码版。使用 v0.2.0 发行包时，请将 `auth` 换成 `authorize`，将 `demo` 换成 `serve`，并去掉 `--json`。CLI 和 Skill 请使用同一版本。
+
 需要在手机上继续任务时，在同一个 Codex 会话中先执行以下命令。它只申请交互权限，不发消息。
 
 ```sh
-mazai authorize --agent codex --via feishu
+mazai auth --agent codex --via feishu --json
 ```
 
 确认返回 `authorized` 后再离开电脑。若返回 `grant_id`，请在完成时给 `ask` 加上 `--grant 实际编号`。单向发送可直接跳过授权。
@@ -107,9 +109,19 @@ mazai send --agent codex --via feishu --to me "检查完成，无需回复。"
 mazai send --agent codex --via feishu --to 张三 --stdin < review.txt
 ```
 
-- `authorize`、`send` 和 `ask` 按需启动后台服务。直接调用 `send --to me` 只发一次。Skill 根据用户意图选择命令。
-- `ask` 只发给绑定的本人，不接受 `--to` 或 `--department`。只有 `authorize` 会申请交互授权。稳定会话复用授权。没有稳定 ID 时每个任务使用一次性编号，无需配置 `MAZAI_SESSION`。
-- **完成时不会弹窗。** 缺少有效授权时，`ask` 仅发一条标明无法接收回复的通知，返回 `sent` 和 `notification_only: true`。无需补发。
+**文件与长正文（当前源码版）** 需要同时更新 CLI、服务和 Skill。飞书应用需有上传文件权限。运行 `mazai channels --json` 可查看 `file` 能力和 `max_file_bytes`。这些值表示适配器能力，实际上传权限需单独确认。
+
+```sh
+mazai send --to 张三 --file review.pdf
+mazai send --to 张三 --stdin < review.md
+mazai ask --agent codex --file review.md
+```
+
+以上命令会真实发送。正文超过 16 KiB 会原样转成 `message.md`。`--file` 会把符合条件的 PNG、JPEG、GIF、WebP、BMP 和 ICO 作为图片消息直接展示。其他文件保留原名作为附件发送。图片上限为 10 MB，附件上限为 30 MB。使用文件提问时，请引用文件后面的**文字提示**回复。[发送限制和失败处理](docs/usage.md#文件与长正文)
+
+- `auth`、`send` 和 `ask` 按需启动后台服务。直接调用 `send --to me` 只发一次。Skill 根据用户意图选择命令。
+- `ask` 只发给绑定的本人，不接受 `--to` 或 `--department`。只有 `auth` 会申请交互授权。稳定会话复用授权。没有稳定 ID 时每个任务使用一次性编号，无需配置 `MAZAI_SESSION`。
+- **完成时不会弹窗。** 缺少有效授权时，`ask` 只发送单向通知或文件，返回 `sent` 和 `notification_only: true`。无需补发。
 - 每个问题都有独立编号。意外断线或分段等待结束后，30 秒内可用 `mazai wait --agent codex req_...` 接续。用 `mazai cancel --agent codex req_...` 取消指定问题。请替换实际编号，并沿用原来的 Agent 和会话标识。
 - 只有本人在原单聊中**引用原消息**的文本才会交给等待中的 Agent。直接另发一条消息不会生效。
 
@@ -122,13 +134,13 @@ mazai send --agent codex --via feishu --to 张三 --stdin < review.txt
 **终端 A** 启动演示并保持运行。
 
 ```sh
-mazai serve
+mazai demo
 ```
 
 **终端 B** 发起模拟提问。`--via demo` 可防止误发到飞书。
 
 ```sh
-mazai ask --agent terminal --via demo --wait 2m "审查完成，是否继续修复？"
+mazai ask --json --agent terminal --via demo --wait 2m "审查完成，是否继续修复？"
 ```
 
 在**终端 A** 用屏幕上的实际编号替换 `req_...`，输入整行。
@@ -141,16 +153,36 @@ reply req_... 继续修复
 
 ## 服务与日志
 
+以下新增命令需要 v0.3.0 构建或当前源码版。升级前请先让需要保留的等待结束，用 `mazai stop` 停止旧服务，再更新 CLI 和 Skill。
+
+```sh
+mazai channels
+mazai sessions
+```
+
+两条命令都支持 `--json`，不会启动服务或发送消息。`channels` 中的 `idle` 表示已绑定但未监听，`listening` 表示订阅已经就绪。登录和权限请用 `mazai doctor --via feishu` 预检。
+
+运行 `mazai init` 自动生成 `~/.mazai/config.json` 并迁移旧绑定。`mazai config` 显示脱敏配置。终端默认显示中文结果，管道默认输出 JSON。Agent 请显式传 `--json`，通过 `--stdin` 传正文。当前仅支持飞书，单次指定渠道可用 `--via feishu`。
+
+授权默认 **24 小时**，可在 [配置文件](examples/config.example.json) 中设置 `authorization_ttl`。普通调用不续期。等待以问题和授权中较早的截止时间为准，到期后不会交付迟到的回复。
+
 | 命令 | 作用 |
 | --- | --- |
-| `mazai authorize --agent codex` | 在任务开始时申请或复用授权 |
-| `mazai status --agent codex` | 查看服务和当前会话的授权状态 |
+| `mazai channels add feishu` | 绑定或更换飞书账号 |
+| `mazai channels set-default feishu` | 设置默认渠道 |
+| `mazai channels remove feishu` | 移除本地绑定 |
+| `mazai revoke --ref abc123` | 按 sessions 中的唯一短编号撤销 |
+| `mazai logs --agent codex` | 按 Agent 筛选日志 |
+| `mazai auth --agent codex` | 在任务开始时申请或复用授权 |
+| `mazai status --agent codex` | 查看当前会话授权、到期时间及剩余秒数 |
+| `mazai auth --agent codex --renew` | 在 Mac 上确认续期，已有等待的截止时间不变 |
+| `mazai revoke --all` | 撤销全部授权并取消所有等待 |
 | `mazai logs` / `mazai logs -n 100` | 查看最近 50 行或指定行数 |
 | `mazai logs -f` | 持续跟踪服务日志 |
 | `mazai revoke --agent codex` | 撤销当前稳定会话授权，同时取消其等待 |
 | `mazai stop` | 停止服务，清空等待和内存授权，保留账号绑定 |
 
-本地数据位于 `~/.mazai/`。日志记录 Agent 标签、操作、结果和短编号，省略正文、收件人、完整请求编号及凭据。Skill 应显式传入 `--agent`。直接调用 CLI 时未识别的来源显示为 `unknown`。[参数、日志与故障排查](docs/usage.md)
+本地数据位于 `~/.mazai/`。日志记录 Agent 标签、操作、结果和短编号。飞书失败日志还可包含错误码、脱敏描述、追踪 ID 和回执异常原因。日志省略正文、收件人、完整本地请求编号及凭据。Skill 应显式传入 `--agent`。直接调用 CLI 时未识别的来源显示为 `unknown`。[参数、日志与故障排查](docs/usage.md)
 
 ## 源码安装
 

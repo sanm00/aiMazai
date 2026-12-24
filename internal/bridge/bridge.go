@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,7 +17,10 @@ type Candidate struct {
 	Name       string `json:"name"`
 	Department string `json:"department"`
 }
-type Receipt struct{ ID, Chat string }
+type Receipt struct {
+	ID, Chat string
+	Image    bool // Confirmed inline image delivery for a file request.
+}
 type Event struct{ ID, Chat, Parent, Sender, Text string }
 
 // Channels resolve recipients internally. The transport calls ready only after
@@ -33,7 +37,17 @@ type Subscriber interface {
 // a buffered reply to a waiter. Cancellation must remain possible meanwhile.
 type IdentityVerifier interface{ Verify(context.Context) error }
 
+type Diagnosis struct {
+	Channel string          `json:"channel"`
+	Bound   bool            `json:"bound"`
+	Refresh bool            `json:"needs_refresh"`
+	Checks  map[string]bool `json:"checks"`
+}
+
 type Request struct {
+	File                                                              *File `json:"file,omitempty"`
+	Ref                                                               string
+	Renew, All                                                        bool
 	Op, Via, Agent, Session, Project, To, Department, Text, ID, Grant string
 	Timeout, Wait                                                     time.Duration
 	Proof                                                             []byte `json:"proof,omitempty"`
@@ -45,20 +59,46 @@ const reconnectGrace = 30 * time.Second
 // to override the locally bound recipient of an interactive request.
 const AskSelfOnly = "ASK_SELF_ONLY"
 
+type Stats struct {
+	Uptime             int64 `json:"uptime_seconds"`
+	AuthorizedSessions int   `json:"authorized_sessions"`
+	Waiting            int   `json:"pending_requests"`
+}
+
+// Diagnostic carries only sanitized, request-local metadata to the service log.
+// Never expose upstream errors in socket responses or command output.
+type Diagnostic struct {
+	Stage, Reason       string
+	APICode             int
+	APIMessage, TraceID string
+}
+
 type Result struct {
-	Grant            string      `json:"grant_id,omitempty"`
-	NotificationOnly bool        `json:"notification_only,omitempty"`
-	RequestScoped    bool        `json:"request_scoped,omitempty"`
-	ReconnectSeconds int         `json:"reconnect_seconds,omitempty"`
-	Authorized       *bool       `json:"ask_authorized,omitempty"`
-	Demo             bool        `json:"demo,omitempty"`
-	Status           string      `json:"status"`
-	ID               string      `json:"request_id,omitempty"`
-	Content          string      `json:"content,omitempty"`
-	Code             string      `json:"code,omitempty"`
-	Candidates       []Candidate `json:"candidates,omitempty"`
-	Session          string      `json:"session,omitempty"`
-	Agent            string      `json:"agent,omitempty"`
+	Diagnostic   *Diagnostic `json:"-"`
+	ImageSent    bool        `json:"image_sent,omitempty"`
+	FileSent     bool        `json:"file_sent,omitempty"`
+	MaxFileBytes int         `json:"max_file_bytes,omitempty"`
+	*Stats
+	Message string `json:"message,omitempty"`
+	*Lifetime
+	Ref              string        `json:"ref,omitempty"`
+	Sessions         []SessionInfo `json:"sessions,omitempty"`
+	Channel          string        `json:"channel,omitempty"`
+	Listening        bool          `json:"listening,omitempty"`
+	AuthorizationTTL string        `json:"authorization_ttl,omitempty"`
+	Grant            string        `json:"grant_id,omitempty"`
+	NotificationOnly bool          `json:"notification_only,omitempty"`
+	RequestScoped    bool          `json:"request_scoped,omitempty"`
+	ReconnectSeconds int           `json:"reconnect_seconds,omitempty"`
+	Authorized       *bool         `json:"ask_authorized,omitempty"`
+	Demo             bool          `json:"demo,omitempty"`
+	Status           string        `json:"status"`
+	ID               string        `json:"request_id,omitempty"`
+	Content          string        `json:"content,omitempty"`
+	Code             string        `json:"code,omitempty"`
+	Candidates       []Candidate   `json:"candidates,omitempty"`
+	Session          string        `json:"session,omitempty"`
+	Agent            string        `json:"agent,omitempty"`
 }
 
 func Error(code string) *Result { return &Result{Status: "error", Code: code} }
@@ -73,23 +113,25 @@ func randomID() string {
 }
 
 type pending struct {
-	early              []Event
-	id, session, agent string
-	receipt            Receipt
-	until              time.Time
-	state, reply       string
-	changed            chan struct{}
-	waiters            int
-	reconnectBy        time.Time
-	timer              *time.Timer
-	abort              context.CancelFunc
-	log                LogEvent
+	fileSent, imageSent bool
+	authLimited         bool
+	early               []Event
+	id, session, agent  string
+	receipt             Receipt
+	until               time.Time
+	state, reply        string
+	changed             chan struct{}
+	waiters             int
+	reconnectBy         time.Time
+	timer               *time.Timer
+	abort               context.CancelFunc
+	log                 LogEvent
 }
 
 func (p *pending) set(state string) {
 	p.state = state
 	if p.log != nil {
-		p.log("request", state, p.id, p.agent)
+		p.log("request", state, p.id, p.agent, nil)
 	}
 	if !p.active() {
 		p.clearGrace()
@@ -100,13 +142,24 @@ func (p *pending) set(state string) {
 	close(p.changed)
 	p.changed = make(chan struct{})
 }
+func (p *pending) result() *Result {
+	if p.state == "auth_expired" {
+		return &Result{Status: "error", Code: "AUTH_EXPIRED", ID: p.id, FileSent: p.fileSent, ImageSent: p.imageSent}
+	}
+	return &Result{Status: p.state, ID: p.id, FileSent: p.fileSent, ImageSent: p.imageSent}
+}
+
 func (p *pending) active() bool { return p.state == "waiting" || p.state == "replied" }
 func (p *pending) expire(now time.Time) {
 	if !p.active() {
 		return
 	}
 	if !now.Before(p.until) {
-		p.set("expired")
+		if p.authLimited {
+			p.set("auth_expired")
+		} else {
+			p.set("expired")
+		}
 	} else if !p.reconnectBy.IsZero() && !now.Before(p.reconnectBy) {
 		p.set("cancelled")
 	}
@@ -145,34 +198,30 @@ func (h *Hub) allowReconnect(p *pending) {
 // explicit approval and a ready reply subscription.
 type ApproveAsk func(ctx context.Context, session, project string) *Result
 
-// LogEvent receives only fixed event names, states and a local identifier.
-type LogEvent func(event, state, id, agent string)
-
-type singleGrant struct {
-	agent string
-	until time.Time
-}
+// LogEvent receives fixed event names, states and optional sanitized diagnostics.
+type LogEvent func(event, state, id, agent string, detail *Diagnostic)
 
 type Hub struct {
-	Log       LogEvent // set before serving requests
-	approve   ApproveAsk
-	prompting map[string]context.CancelFunc
-	channel   Channel
-	owner     string
-	demo      bool
-	mu        sync.Mutex
-	enabled   map[string]bool
-	single    map[string]singleGrant
-	requests  map[string]*pending
-	seen      map[string]time.Time
+	started          time.Time
+	AuthorizationTTL time.Duration // set before serving requests
+	Listening        atomic.Bool
+	Log              LogEvent // set before serving requests
+	approve          ApproveAsk
+	prompting        map[string]context.CancelFunc
+	channel          Channel
+	owner            string
+	demo             bool
+	mu               sync.Mutex
+	grants           map[string]authorization
+	requests         map[string]*pending
+	seen             map[string]time.Time
 }
 
 func New(ch Channel, owner string, demo bool, approve ApproveAsk) *Hub {
-	return &Hub{channel: ch, owner: owner, demo: demo, approve: approve,
+	return &Hub{started: time.Now(), channel: ch, owner: owner, demo: demo, approve: approve,
 		prompting: make(map[string]context.CancelFunc),
-		enabled:   make(map[string]bool),
-		single:    make(map[string]singleGrant),
-		requests:  make(map[string]*pending), seen: make(map[string]time.Time)}
+		grants:    make(map[string]authorization), AuthorizationTTL: DefaultAuthorizationTTL,
+		requests: make(map[string]*pending), seen: make(map[string]time.Time)}
 }
 
 var AgentName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
@@ -180,87 +229,6 @@ var AgentName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 func (r Request) scope() string { return r.Agent + "/" + r.Session }
 
 var SessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
-
-func (h *Hub) revoke(session string) {
-	if abort := h.prompting[session]; abort != nil {
-		abort()
-	}
-	for _, p := range h.requests {
-		if p.session == session {
-			p.cancel()
-		}
-	}
-	delete(h.enabled, session)
-}
-
-// Called with mu held. Never block cancellation or other sessions on the GUI.
-func (h *Hub) authorize(ctx context.Context, r Request) *Result {
-	if r.To != "" || r.Department != "" || r.Text != "" || r.Grant != "" {
-		return Error("INVALID_AUTHORIZATION")
-	}
-	if _, ok := h.channel.(Subscriber); !ok {
-		return Error("ASK_UNSUPPORTED")
-	}
-	if h.demo || h.enabled[r.scope()] {
-		return &Result{Status: "authorized"}
-	}
-	// Anonymous approvals are scoped to this invocation. Never create a
-	// reusable "default" grant, even while another dialog is open.
-	anonymous := r.Session == "default"
-	if h.approve == nil {
-		return Error("ASK_PROMPT_UNAVAILABLE")
-	}
-	if !anonymous && h.prompting[r.scope()] != nil {
-		return Error("ASK_IN_PROGRESS")
-	}
-	promptCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	label := r.Agent + " / " + r.Session
-	var grant string
-	if anonymous {
-		grant = randomID()
-		label = "一次性请求 " + r.Agent + " / " + grant[:8]
-	} else {
-		h.prompting[r.scope()] = cancel
-	}
-	h.mu.Unlock()
-	problem := h.approve(promptCtx, label, r.Project)
-	h.mu.Lock()
-	if !anonymous {
-		delete(h.prompting, r.scope())
-	}
-	if promptCtx.Err() != nil {
-		return &Result{Status: "cancelled"}
-	}
-	if problem != nil {
-		return problem
-	}
-	result := &Result{Status: "authorized"}
-	if anonymous {
-		result.Grant = "grant_" + grant
-		h.single[result.Grant] = singleGrant{r.Agent, time.Now().Add(24 * time.Hour)}
-	} else {
-		h.enabled[r.scope()] = true
-	}
-	return result
-}
-
-// Check and consume a one-shot grant under the same lock as request creation.
-// A missing or expired grant cannot create a reply route.
-func (h *Hub) takeApproval(r Request) bool {
-	if h.demo {
-		return true
-	}
-	if r.Session != "default" {
-		return r.Grant == "" && h.enabled[r.scope()]
-	}
-	g, ok := h.single[r.Grant]
-	if !ok || g.agent != r.Agent {
-		return false
-	}
-	delete(h.single, r.Grant)
-	return time.Now().Before(g.until)
-}
 
 func (p *pending) cancel() {
 	if p.active() {
@@ -300,11 +268,7 @@ func (h *Hub) cancelSingle(session string) *Result {
 func (h *Hub) Prune(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for key, g := range h.single {
-		if !now.Before(g.until) {
-			delete(h.single, key)
-		}
-	}
+	h.expireGrants(now)
 	for k, t := range h.seen {
 		if now.After(t) {
 			delete(h.seen, k)
@@ -355,10 +319,14 @@ func (h *Hub) deliver(p *pending, e Event) {
 
 func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	defer func() {
-		if h.demo && result != nil {
-			result.Demo = true
+		if result != nil {
+			result.Demo = h.demo
+			result.Channel = h.channel.Name()
 		}
 	}()
+	if r.File != nil && r.Op != "ask" && r.Op != "send" {
+		return Error("INVALID_FILE")
+	}
 	if r.Via != "" && r.Via != h.channel.Name() {
 		return Error("CHANNEL_UNAVAILABLE")
 	}
@@ -379,18 +347,51 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	if ctx.Err() != nil {
 		return Error("INTERRUPTED")
 	}
+	now := time.Now()
+	h.expireGrants(now)
 	switch r.Op {
+	case "sessions":
+		return &Result{Status: "running", Sessions: h.sessions(now)}
 	case "status":
-		allowed := h.enabled[r.scope()]
-		return &Result{Status: "running", RequestScoped: true, Agent: r.Agent, Session: r.Session, Authorized: &allowed, ReconnectSeconds: int(reconnectGrace / time.Second)}
+		g, allowed := h.grants[r.scope()]
+		res := &Result{
+			Status: "running", MaxFileBytes: h.maxFileBytes(), Channel: h.channel.Name(), Listening: h.Listening.Load(),
+			AuthorizationTTL: h.AuthorizationTTL.String(), Authorized: &allowed,
+			Agent: r.Agent, Session: r.Session, RequestScoped: true,
+			ReconnectSeconds: int(reconnectGrace / time.Second),
+		}
+		res.Stats = &Stats{Uptime: int64(now.Sub(h.started) / time.Second), AuthorizedSessions: len(h.grants)}
+		for _, n := range h.waiting(now) {
+			res.Waiting += n
+		}
+		if allowed {
+			life := g.lifetime(now)
+			res.Lifetime = &life
+			res.Ref = g.ref
+		}
+		return res
 	case "authorize":
 		return h.authorize(ctx, r)
 	case "revoke":
+		if r.Ref != "" {
+			if r.Session != "default" || r.All || r.Grant != "" {
+				return Error("INVALID_REVOCATION")
+			}
+			return h.revokeRef(r.Ref)
+		}
+		if r.All {
+			if r.Grant != "" || r.Session != "default" {
+				return Error("INVALID_REVOCATION")
+			}
+			h.revoke("")
+			return &Result{Status: "revoked"}
+		}
 		if r.Grant != "" {
-			if r.Session != "default" || h.single[r.Grant].agent != r.Agent {
+			g := h.grants[r.Grant]
+			if r.Session != "default" || g.kind != "once" || g.agent != r.Agent {
 				return Error("UNKNOWN_GRANT")
 			}
-			delete(h.single, r.Grant)
+			h.removeGrant(r.Grant, "revoked")
 			return &Result{Status: "revoked"}
 		}
 		if r.Session == "default" {
@@ -399,12 +400,32 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 		h.revoke(r.scope())
 		return &Result{Status: "revoked"}
 	case "ask", "send":
-		if len(r.Text) > 16384 || strings.TrimSpace(r.Text) == "" {
+		if r.File == nil && len(r.Text) > TextLimit {
+			if len(r.Text) > FileLimit {
+				return Error("FILE_TOO_LARGE")
+			}
+			if strings.TrimSpace(r.Text) == "" {
+				return Error("INVALID_TEXT")
+			}
+			r.SetText([]byte(r.Text))
+		}
+		if r.File != nil {
+			if r.Text != "" || !r.File.Valid() {
+				return Error("INVALID_FILE")
+			}
+			limit := h.maxFileBytes()
+			if limit <= 0 {
+				return Error("FILE_UNSUPPORTED")
+			}
+			if len(r.File.Data) > limit {
+				return Error("FILE_TOO_LARGE")
+			}
+		} else if strings.TrimSpace(r.Text) == "" {
 			return Error("INVALID_TEXT")
 		}
 		id := NewID()
 		if h.Log != nil {
-			h.Log(r.Op, "start", id, r.Agent)
+			h.Log(r.Op, "start", id, r.Agent, nil)
 			defer func() {
 				if result != nil {
 					state := result.Status
@@ -414,12 +435,12 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 					if result.Code != "" {
 						state = result.Code
 					}
-					h.Log(r.Op, state, id, r.Agent)
+					h.Log(r.Op, state, id, r.Agent, result.Diagnostic)
 				}
 			}()
 		}
 		var target Target
-		interactive := false
+		var p *pending
 		if r.Op == "ask" {
 			if r.To != "" || r.Department != "" {
 				return Error(AskSelfOnly)
@@ -430,10 +451,18 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			if r.Timeout <= 0 || r.Timeout > 24*time.Hour {
 				return Error("INVALID_ASK")
 			}
-			interactive = h.takeApproval(r)
-			if interactive {
-				r.Text += "\n\n请引用本条消息回复下一步。"
-			} else {
+			if end, interactive := h.takeApproval(r); interactive {
+				// Both deadlines include time the machine spends asleep.
+				p = &pending{
+					id: id, session: r.scope(), agent: r.Agent, until: time.Now().Round(0).Add(r.Timeout),
+					state: "waiting", changed: make(chan struct{}), log: h.Log,
+				}
+				if !end.IsZero() && !end.After(p.until) {
+					p.until = end
+					p.authLimited = true
+				}
+				r.Text += "\n\n请引用本条消息回复下一步。截止时间 " + p.until.Format("2006-01-02 15:04:05 -07:00")
+			} else if r.File == nil {
 				r.Text += "\n\n仅通知：远程交互未授权或已失效，回复不会交给 Agent。"
 			}
 			target = Target{Name: "me"}
@@ -443,29 +472,28 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			}
 			target = Target{Name: r.To, Department: r.Department}
 		}
-		var p *pending
-		if interactive {
-			p = &pending{id: id, session: r.scope(), agent: r.Agent, until: time.Now().Add(r.Timeout), state: "waiting", changed: make(chan struct{}), log: h.Log}
+		if p != nil {
 			h.requests[id] = p
 			ctx, p.abort = context.WithCancel(ctx)
 			defer func() { p.abort(); p.abort = nil; p.early = nil }()
 		}
-		h.mu.Unlock()
-		receipt, problem := h.channel.Send(ctx, target, r.Text, id)
-		h.mu.Lock()
+		receipt, problem := h.deliverOutbound(ctx, target, r, id, p)
 		if problem != nil {
-			if p != nil && p.state == "cancelled" {
-				return &Result{Status: "cancelled", ID: id}
+			if p != nil {
+				if p.state == "cancelled" {
+					return p.result()
+				}
+				problem.FileSent, problem.ImageSent = p.fileSent, p.imageSent
+				delete(h.requests, id)
 			}
-			delete(h.requests, id)
 			return problem
 		}
 		if p == nil {
-			return &Result{Status: "sent", NotificationOnly: r.Op == "ask"}
+			return &Result{Status: "sent", FileSent: r.File != nil, ImageSent: receipt.Image, NotificationOnly: r.Op == "ask"}
 		}
 		if receipt.ID == "" || receipt.Chat == "" {
 			delete(h.requests, id)
-			return Error("SEND_UNCONFIRMED")
+			return &Result{Status: "error", Code: "SEND_UNCONFIRMED", FileSent: p.fileSent, ImageSent: p.imageSent}
 		}
 		p.receipt = receipt
 
@@ -476,7 +504,7 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 		h.allowReconnect(p)
 		// Return a receipt even for an early reply. The wait operation
 		// still performs identity verification and single-use delivery.
-		receiptResult := &Result{Status: p.state, ID: id}
+		receiptResult := p.result()
 		for _, e := range p.early {
 			if e.Chat == receipt.Chat && e.Parent == receipt.ID {
 				h.deliver(p, e)
@@ -490,17 +518,22 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 			}
 			return h.cancelSingle(r.scope())
 		}
-		if !h.demo && r.Op == "wait" && r.Session != "default" && !h.enabled[r.scope()] {
+		p := h.requests[r.ID]
+		if p != nil && p.session == r.scope() {
+			p.expire(time.Now())
+			if p.state == "auth_expired" || p.state == "expired" {
+				return p.result()
+			}
+		}
+		if _, ok := h.grants[r.scope()]; !h.demo && r.Op == "wait" && r.Session != "default" && !ok {
 			return Error("SESSION_NOT_ALLOWED")
 		}
-		p := h.requests[r.ID]
 		if p == nil || p.session != r.scope() {
 			return Error("UNKNOWN_REQUEST")
 		}
-		p.expire(time.Now())
 		if r.Op == "cancel" {
 			p.cancel()
-			return &Result{Status: p.state, ID: p.id}
+			return p.result()
 		}
 		if r.Wait < 0 || r.Wait > 24*time.Hour {
 			return Error("INVALID_WAIT")
@@ -533,17 +566,24 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 		}
 		if verifier, ok := h.channel.(IdentityVerifier); ok && p.state == "replied" {
 			h.mu.Unlock()
-			err := verifier.Verify(ctx)
+			verifyCtx, cancel := context.WithDeadline(ctx, p.until)
+			err := verifier.Verify(verifyCtx)
+			cancel()
 			h.mu.Lock()
+			p.expire(time.Now())
+			if !p.active() {
+				return p.result()
+			}
 			if ctx.Err() != nil {
 				return Error("INTERRUPTED")
 			}
 			if err != nil {
 				return Error("IDENTITY_UNVERIFIED")
 			}
-			p.expire(time.Now())
 		}
-		res := &Result{Status: p.state, ID: p.id, Content: p.reply}
+		p.expire(time.Now())
+		res := p.result()
+		res.Content = p.reply
 		if p.state == "replied" {
 			p.set("consumed")
 		}

@@ -21,9 +21,9 @@ Mazai connects a running agent on your Mac to Feishu. Ask the agent to review a 
 | Install the release or try the offline demo | An Apple Silicon or Intel Mac. No Go, Git or Feishu account required |
 | Send or receive Feishu messages | **Install [Lark CLI (`lark-cli`)](https://github.com/larksuite/cli#installation--quick-start) separately and sign in.** Mazai was tested with version 1.0.101 |
 | Continue a task from your phone | A bot with direct messaging permissions and the `im.message.receive_v1` event subscription. Keep the local agent running and able to invoke `mazai` |
-| Look up a colleague by name or work email | A user identity under the same Feishu app with directory search access. The bot must be able to message that colleague |
+| Message a colleague by name or work email | Mazai searches and sends as you. Grant directory search and user messaging permissions. Messages to yourself come from the bot |
 
-Mazai supports plain-text direct messages within your organization. It does not create or wake agent sessions or execute incoming messages.
+The current source build supports direct text and file messages within your organization and accepts text replies. It does not create or wake agent sessions or execute incoming messages.
 
 ## Install the release
 
@@ -91,10 +91,12 @@ test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skil
 
 ### Use the CLI directly
 
+The examples below use the v0.3.0 source build. With v0.2.0 use `authorize` for `auth`, `serve` for `demo`, and omit `--json`. Keep the CLI and Skill versions in sync.
+
 To continue the task from your phone, run this command in the same Codex session before starting work. It requests local approval without sending anything.
 
 ```sh
-mazai authorize --agent codex --via feishu
+mazai auth --agent codex --via feishu --json
 ```
 
 Wait for `authorized` before leaving your Mac. If the result contains a `grant_id`, pass its value to `ask` with `--grant`. Skip approval for one-way messages.
@@ -107,9 +109,11 @@ mazai send --agent codex --via feishu --to me "Review complete. No reply needed.
 mazai send --agent codex --via feishu --to Sam --stdin < review.txt
 ```
 
-- `authorize`, `send` and `ask` start the background service on demand. The Skill chooses a command based on your intent. A direct `send --to me` always delivers a one-way notification.
-- `ask` only contacts the bound owner and rejects `--to` and `--department`. Only `authorize` requests approval. Stable sessions reuse it. Other agents receive a single-use ID per task. No `MAZAI_SESSION` is needed.
-- **Completion never prompts for approval.** Without a valid grant, `ask` sends a single notification explaining that replies will be ignored. It returns `sent` with `notification_only: true`. Do not resend.
+**Files and long messages (current source build)** require matching CLI, service and Skill versions and file upload permission for the Feishu app. Use `mazai send --to Sam --file review.pdf` to send an attachment with its original name. The same flag automatically sends eligible PNG, JPEG, GIF, WebP, BMP and ICO files up to 10 MB as inline images. Confirmed inline deliveries include `image_sent: true` alongside `file_sent: true`. UTF-8 bodies over 16 KiB are automatically sent unchanged as `message.md`. The current maximum is 30 MB. For an authorized `ask --file review.md`, reply to the separate text prompt. A result with `file_sent: true` confirms file delivery even if the prompt failed. Never resend automatically.
+
+- `auth`, `send` and `ask` start the background service on demand. The Skill chooses a command based on your intent. A direct `send --to me` always delivers a one-way notification.
+- `ask` only contacts the bound owner and rejects `--to` and `--department`. Only `auth` requests approval. Stable sessions reuse it. Other agents receive a single-use ID per task. No `MAZAI_SESSION` is needed.
+- **Completion never prompts for approval.** Without a valid grant, `ask` sends a one-way notification or the file alone. It returns `sent` with `notification_only: true`. Do not resend.
 - Each question has a separate ID. After a disconnect or a timed wait segment, resume within 30 seconds with `mazai wait --agent codex req_...`. To cancel one question, use `mazai cancel --agent codex req_...`. Substitute the actual ID and retain the agent and session identifiers.
 - Use **Reply** on the original bot message in the same direct chat. A new standalone message will not reach the waiting agent.
 
@@ -122,13 +126,13 @@ Open two terminals with `mazai` on the PATH. Demo and live services cannot run s
 In **terminal A**, start the demo and leave it running.
 
 ```sh
-mazai serve
+mazai demo
 ```
 
 In **terminal B**, ask a simulated question. The explicit `--via demo` prevents sending it to Feishu.
 
 ```sh
-mazai ask --agent terminal --via demo --wait 2m "Review complete. Fix the failing test?"
+mazai ask --json --agent terminal --via demo --wait 2m "Review complete. Fix the failing test?"
 ```
 
 In **terminal A**, replace `req_...` with the displayed ID and enter the full line.
@@ -141,16 +145,36 @@ Terminal B prints JSON containing `"demo":true`, `"status":"replied"` and `"cont
 
 ## Service and logs
 
+The new commands below require a v0.3.0 build or the current source tree. Before upgrading, let pending requests finish, run `mazai stop`, and update the CLI and Skill together.
+
+```sh
+mazai channels
+mazai sessions
+```
+
+Both accept `--json` and work without starting the service or sending messages. In `channels`, `idle` means a local binding exists and `listening` means the subscription is ready. Check the current login with `mazai doctor --via feishu`.
+
+Run `mazai init` to create `~/.mazai/config.json` and migrate the previous binding. Use `mazai config` to inspect masked settings. The CLI prints readable results in a terminal and JSON when piped. Agents should pass `--json` explicitly and use `--stdin` for message bodies. Feishu is currently the only IM. Use `--via feishu` for a single request.
+
+Approval lasts **24 hours** by default. Set `authorization_ttl` in the [configuration file](examples/config.example.json) to change it. Regular use never extends approval. A reply must be delivered before both the request and the approval expire.
+
 | Command | Purpose |
 | --- | --- |
-| `mazai authorize --agent codex` | Request or reuse approval before starting a task |
-| `mazai status --agent codex` | Check the service and current session approval |
+| `mazai channels add feishu` | Add or rebind Feishu |
+| `mazai channels set-default feishu` | Set the default channel |
+| `mazai channels remove feishu` | Remove the local binding |
+| `mazai revoke --ref abc123` | Revoke by unique prefix from sessions |
+| `mazai logs --agent codex` | Filter events by agent |
+| `mazai auth --agent codex` | Request or reuse approval before starting a task |
+| `mazai status --agent codex` | Check current approval, expiry time and remaining seconds |
+| `mazai auth --agent codex --renew` | Confirm renewal on your Mac. Existing requests keep their original deadlines |
+| `mazai revoke --all` | Revoke all approvals and cancel pending requests |
 | `mazai logs` / `mazai logs -n 100` | Show the last 50 lines or a specified count |
 | `mazai logs -f` | Follow new service events |
 | `mazai revoke --agent codex` | Revoke approval and cancel pending requests for the current stable session |
 | `mazai stop` | Clear pending requests and grants, retaining the account binding |
 
-Local data lives in `~/.mazai/`. Logs include the agent label, operation, result and a short reference. They omit bodies, recipients, full IDs and credentials. The Skill must pass `--agent`. Unrecognized direct CLI callers appear as `unknown`. See the [user guide in Chinese](docs/usage.md).
+Local data lives in `~/.mazai/`. Logs include the agent label, operation, result and a short reference. Feishu failures can include an API code, a sanitized description, a trace ID and the reason a receipt could not be verified. Logs omit bodies, recipients, full local request IDs and credentials. The Skill must pass `--agent`. Unrecognized direct CLI callers appear as `unknown`. See the [user guide in Chinese](docs/usage.md).
 
 ## Build from source
 

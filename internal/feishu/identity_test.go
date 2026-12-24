@@ -36,7 +36,7 @@ printf '{"identity":"%s","profile":"sample","appId":"%s","available":true,"token
 	if err != nil || c.Owner() != "ou_user1" {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, "feishu-binding.json")
+	path := filepath.Join(dir, "config.json")
 	no := func(string) bool { return false }
 	yes := func(string) bool { return true }
 	if c.Bind(ctx, dir, false, no) == nil {

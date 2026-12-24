@@ -3,12 +3,13 @@ package cli
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,20 +84,36 @@ func (l *serviceLog) close() {
 
 // Never log request structs, message content, users, session names or raw errors.
 func (l *serviceLog) event(event, state, id, agent string) {
+	l.writeEvent(event, state, id, agent, nil)
+}
+
+func (l *serviceLog) writeEvent(event, state, id, agent string, detail *bridge.Diagnostic) {
 	if !bridge.AgentName.MatchString(agent) {
 		agent = "unknown"
 	}
-	ref := ""
+	var fields strings.Builder
 	if id != "" {
 		digest := sha256.Sum256([]byte(id))
-		ref = fmt.Sprintf(" ref=%x", digest[:5])
+		fmt.Fprintf(&fields, " ref=%x", digest[:5])
+	}
+	if detail != nil {
+		fmt.Fprintf(&fields, " stage=%s reason=%s", detail.Stage, detail.Reason)
+		if detail.APICode != 0 {
+			fmt.Fprintf(&fields, " api_code=%d", detail.APICode)
+		}
+		if detail.APIMessage != "" {
+			fmt.Fprintf(&fields, " api_message=%q", detail.APIMessage)
+		}
+		if detail.TraceID != "" {
+			fmt.Fprintf(&fields, " trace_id=%s", detail.TraceID)
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file == nil {
 		return
 	}
-	line := fmt.Sprintf("%s mode=%s agent=%s event=%s state=%s%s\n", time.Now().Format(time.RFC3339), l.mode, agent, event, state, ref)
+	line := fmt.Sprintf("%s mode=%s agent=%s event=%s state=%s%s\n", time.Now().Format(time.RFC3339), l.mode, agent, event, state, fields.String())
 	if l.size+int64(len(line)) > maxLogSize {
 		if os.Rename(l.path, l.path+".1") != nil {
 			return
@@ -111,35 +128,20 @@ func (l *serviceLog) event(event, state, id, agent string) {
 	l.size += int64(n)
 }
 
-func showLogs(ctx context.Context, dir string, args []string) error {
-	f := flag.NewFlagSet("logs", flag.ContinueOnError)
-	n := f.Int("n", 50, "最近多少行，0 到 10000")
-	follow := f.Bool("f", false, "持续查看新日志")
-	f.BoolVar(follow, "follow", false, "持续查看新日志")
-	if err := f.Parse(args); err != nil {
-		return err
-	}
-	if *n < 0 || *n > 10000 || f.NArg() != 0 {
-		return errors.New("用法：mazai logs [-n 50] [-f]")
-	}
+func (c command) showLogs(ctx context.Context, dir string) error {
 	path, err := logPath(dir)
 	if err != nil {
 		return err
 	}
-	if !*follow && *n > 0 {
-		if info, err := os.Lstat(path); os.IsNotExist(err) || (err == nil && info.Mode().IsRegular() && info.Size() == 0) {
-			fmt.Fprintln(os.Stderr, "暂无服务日志，启动新版服务后开始记录。")
-			return nil
-		}
-	}
-	return tailLog(ctx, path, *n, *follow, os.Stdout)
+	return c.tailLog(ctx, path, os.Stdout)
 }
 
-func tailLog(ctx context.Context, path string, n int, follow bool, out io.Writer) error {
+func (c command) tailLog(ctx context.Context, path string, out io.Writer) error {
 	var previous os.FileInfo
 	var offset int64
 	first := true
 	for {
+		lines := []string{}
 		f, err := openLog(path, os.O_RDONLY)
 		if err == nil {
 			info, err := f.Stat()
@@ -161,19 +163,33 @@ func tailLog(ctx context.Context, path string, n int, follow bool, out io.Writer
 				return err
 			}
 			offset += int64(len(data))
-			lines := string(data)
-			if first {
-				list := strings.SplitAfter(lines, "\n")
-				lines = strings.Join(list[max(0, len(list)-1-n):], "")
+			if len(data) > 0 {
+				lines = strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 			}
-			if _, err := io.WriteString(out, lines); err != nil {
-				return err
+			if c.Agent != "" {
+				lines = slices.DeleteFunc(lines, func(line string) bool { return !strings.Contains(line, " agent="+c.Agent+" ") })
+			}
+			if first {
+				lines = lines[max(0, len(lines)-c.lines):]
 			}
 		} else if !os.IsNotExist(err) {
 			return err
 		}
+		if c.machine && !c.follow {
+			return json.NewEncoder(out).Encode(lines)
+		}
+		for _, line := range lines {
+			if c.machine {
+				err = json.NewEncoder(out).Encode(line)
+			} else {
+				_, err = fmt.Fprintln(out, line)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		first = false
-		if !follow {
+		if !c.follow {
 			return nil
 		}
 		select {

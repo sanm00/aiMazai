@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"mazai/internal/bridge"
+	"mazai/internal/settings"
 )
 
 var errOffline = errors.New("马仔服务未运行")
-var errLegacy = errors.New("旧版服务不支持提前授权，请确认没有待处理的等待后运行 mazai stop，再用新版客户端启动")
+var errLegacy = errors.New("旧版服务不支持此操作，请确认没有待处理的等待后运行 mazai stop，再用新版客户端启动")
 
 // Probe without sending any user content. Only a missing or stale socket
 // permits startup. A broken connection after POST never causes a replay.
@@ -30,8 +31,11 @@ func probe(ctx context.Context, path string, r bridge.Request) error {
 	if res.Status != "running" {
 		return errLegacy
 	}
-	if r.Op == "ask" && !res.RequestScoped {
-		return errors.New("当前服务不支持按请求隔离，请在其他等待结束后运行 mazai stop，再重新提问")
+	if r.File != nil && res.MaxFileBytes == 0 {
+		return commandError{"FILE_UNSUPPORTED", errors.New("当前渠道或运行中的旧服务不支持文件发送")}
+	}
+	if (r.Op == "ask" || r.Op == "authorize") && (!res.RequestScoped || res.AuthorizationTTL == "") {
+		return errLegacy
 	}
 	return nil
 }
@@ -43,15 +47,15 @@ func ensureService(ctx context.Context, dir string, r bridge.Request) error {
 		return err
 	}
 	if r.Via == "demo" {
-		return errors.New("离线演示未运行，请启动 mazai serve")
+		return errors.New("离线演示未运行，请启动 mazai demo")
 	}
 	if r.Via != "" {
-		cfg, _, err := readConfig(dir, "")
+		cfg, _, err := settings.Read(dir, "")
 		if err != nil {
 			return err
 		}
-		if r.Via != cfg.channel() {
-			return errors.New("指定渠道不可用")
+		if r.Via != cfg.Channel() {
+			return commandError{"CHANNEL_UNAVAILABLE", errors.New("指定渠道不可用")}
 		}
 	}
 

@@ -13,6 +13,7 @@ __pycache__/
 /.mazai/
 /config.json
 /feishu-binding.json
+/feishu-binding.json.bak
 /hooks.json
 *.sock
 .env

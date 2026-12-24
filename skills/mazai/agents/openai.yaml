@@ -1,4 +1,4 @@
 interface:
   display_name: "AI 马仔"
-  short_description: "用马仔通知本人并等待引用回复，或单向分享结果给同事"
-  default_prompt: "使用 $mazai 把刚才的 PR 审查结果通过飞书发送给我。"
+  short_description: "用马仔发送消息和文件，向同事分享结果或在原会话展示飞书回复"
+  default_prompt: "用 $mazai 把刚才的 PR 评审原文发到我的飞书，收到回复后先展示再处理。"

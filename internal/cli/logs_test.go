@@ -33,7 +33,7 @@ func TestFollowAndRotate(t *testing.T) {
 	defer cancel()
 	lines := make(logSink, 4)
 	done := make(chan error, 1)
-	go func() { done <- tailLog(ctx, l.path, 1, true, lines) }()
+	go func() { done <- (command{lines: 1, follow: true}).tailLog(ctx, l.path, lines) }()
 	check := func(want string) {
 		t.Helper()
 		select {
@@ -59,7 +59,7 @@ func TestFollowAndRotate(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := tailLog(ctx, l.path, 0, false, &out); err != nil || out.Len() != 0 {
+	if err := (command{}).tailLog(ctx, l.path, &out); err != nil || out.Len() != 0 {
 		t.Fatal(err, out.String())
 	}
 }

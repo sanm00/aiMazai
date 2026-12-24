@@ -3,7 +3,6 @@ package feishu
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,28 +34,6 @@ func (c *Client) cmd(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, c.bin, append([]string{"--profile", c.bound.Profile}, args...)...)
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
-}
-
-// Never include raw CLI diagnostics, credentials or directory results in errors.
-func (c *Client) run(ctx context.Context, dst any, stdin []byte, args ...string) bool {
-	cmd := c.cmd(ctx, args...)
-	cmd.Stdin = bytes.NewReader(stdin)
-	out, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	var envelope struct {
-		OK   *bool
-		Data json.RawMessage
-		Dry  bool `json:"dry_run"`
-	}
-	if json.Unmarshal(out, &envelope) != nil || envelope.Dry || (envelope.OK != nil && !*envelope.OK) {
-		return false
-	}
-	if len(envelope.Data) > 0 {
-		out = envelope.Data
-	}
-	return json.Unmarshal(out, dst) == nil
 }
 
 type user struct {
@@ -100,35 +77,106 @@ func (d directory) resolve(t bridge.Target) (string, *bridge.Result) {
 		return "", &bridge.Result{Status: "error", Code: "AMBIGUOUS_RECIPIENT", Candidates: matches}
 	}
 }
-func (c *Client) Send(parent context.Context, t bridge.Target, text, key string) (bridge.Receipt, *bridge.Result) {
-	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
-	defer cancel()
-	var receipt bridge.Receipt
+
+const MaxFileBytes = 30_000_000
+
+func (*Client) MaxFileBytes() int { return MaxFileBytes }
+
+func (c *Client) recipient(ctx context.Context, t bridge.Target) (string, *bridge.Result) {
 	if c.Verify(ctx) != nil {
-		if parent.Err() != nil {
-			return receipt, bridge.Error("INTERRUPTED")
+		if ctx.Err() != nil {
+			return "", bridge.Error("INTERRUPTED")
 		}
-		return receipt, bridge.Error("IDENTITY_UNVERIFIED")
+		return "", bridge.Error("IDENTITY_UNVERIFIED")
 	}
 	id := c.bound.Owner
 	if t.Name != "me" {
 		var d directory
-		if !c.run(ctx, &d, nil, "contact", "+search-user", "--as", "user", "--query", t.Name, "--exclude-external-users", "--format", "json") {
-			return receipt, bridge.Error("SEARCH_FAILED")
+		if detail := c.run(ctx, "search", &d, nil, "contact", "+search-user", "--as", "user", "--query", t.Name, "--exclude-external-users", "--format", "json"); detail.Reason != "" {
+			return "", failure("SEARCH_FAILED", detail)
 		}
 		var problem *bridge.Result
 		id, problem = d.resolve(t)
 		if problem != nil {
-			return receipt, problem
+			return "", problem
 		}
 		if c.Verify(ctx) != nil {
-			if parent.Err() != nil {
-				return receipt, bridge.Error("INTERRUPTED")
+			if ctx.Err() != nil {
+				return "", bridge.Error("INTERRUPTED")
 			}
-			return receipt, bridge.Error("IDENTITY_UNVERIFIED")
+			return "", bridge.Error("IDENTITY_UNVERIFIED")
 		}
 	}
-	body, _ := json.Marshal(map[string]string{"text": text})
+	return id, nil
+}
+
+// Use the resolved open ID so the owner's name and email behave like "me".
+// Upload and delivery must use the same identity, with no fallback on failure.
+func (c *Client) senderFor(id string) string {
+	if id == c.bound.Owner {
+		return "bot"
+	}
+	return "user"
+}
+
+func (c *Client) Send(parent context.Context, t bridge.Target, text, key string) (bridge.Receipt, *bridge.Result) {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
+	id, problem := c.recipient(ctx, t)
+	if problem != nil {
+		return bridge.Receipt{}, problem
+	}
+	return c.sendContent(ctx, id, "text", map[string]string{"text": text}, key)
+}
+
+// Resolve and verify before uploading. Stdin keeps file contents out of
+// command arguments and avoids writing a second copy to a temporary file.
+func (c *Client) SendFile(parent context.Context, t bridge.Target, file bridge.File, key string) (bridge.Receipt, *bridge.Result) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+	if !file.Valid() || len(file.Data) > MaxFileBytes {
+		return bridge.Receipt{}, bridge.Error("INVALID_FILE")
+	}
+	id, problem := c.recipient(ctx, t)
+	if problem != nil {
+		return bridge.Receipt{}, problem
+	}
+	kind, field, prefix, stage := "file", "file_key", "file_", "upload"
+	meta := map[string]string{"file_type": "stream", "file_name": file.Name}
+	if inlineImage(file.Data) {
+		kind, field, prefix, stage = "image", "image_key", "img_", "upload_image"
+		meta = map[string]string{"image_type": "message"}
+	}
+	body, _ := json.Marshal(meta)
+	var upload struct {
+		FileKey  string `json:"file_key"`
+		ImageKey string `json:"image_key"`
+	}
+	detail := c.run(ctx, stage, &upload, file.Data, "im", kind+"s", "create", "--as", c.senderFor(id), "--data", string(body), "--file", kind+"=-", "--format", "json")
+	resource := upload.FileKey
+	if kind == "image" {
+		resource = upload.ImageKey
+	}
+	if detail.Reason == "" {
+		detail.Reason = validateID(resource, prefix, field)
+	}
+	if detail.Reason != "" {
+		return bridge.Receipt{}, failure("FILE_UPLOAD_FAILED", detail)
+	}
+	if ctx.Err() != nil {
+		return bridge.Receipt{}, bridge.Error("INTERRUPTED")
+	}
+	if c.Verify(ctx) != nil {
+		if parent.Err() != nil {
+			return bridge.Receipt{}, bridge.Error("INTERRUPTED")
+		}
+		return bridge.Receipt{}, bridge.Error("IDENTITY_UNVERIFIED")
+	}
+	return c.sendContent(ctx, id, kind, map[string]string{field: resource}, key)
+}
+
+func (c *Client) sendContent(ctx context.Context, id, kind string, content map[string]string, key string) (bridge.Receipt, *bridge.Result) {
+	body, _ := json.Marshal(content)
 	var result struct {
 		Message string `json:"message_id"`
 		Chat    string `json:"chat_id"`
@@ -136,10 +184,17 @@ func (c *Client) Send(parent context.Context, t bridge.Target, text, key string)
 	// Keep the local request handle out of the IM process and network.
 	digest := sha256.Sum256([]byte("feishu:" + key))
 	key = hex.EncodeToString(digest[:16])
-	if !c.run(ctx, &result, body, "im", "+messages-send", "--as", "bot", "--user-id", id, "--msg-type", "text", "--content", "-", "--idempotency-key", key, "--format", "json") || !strings.HasPrefix(result.Message, "om_") || !strings.HasPrefix(result.Chat, "oc_") {
-		return receipt, bridge.Error("SEND_UNCONFIRMED")
+	detail := c.run(ctx, "send_"+kind, &result, body, "im", "+messages-send", "--as", c.senderFor(id), "--user-id", id, "--msg-type", kind, "--content", "-", "--idempotency-key", key, "--format", "json")
+	if detail.Reason == "" {
+		detail.Reason = validateID(result.Message, "om_", "message_id")
 	}
-	return bridge.Receipt{ID: result.Message, Chat: result.Chat}, nil
+	if detail.Reason == "" {
+		detail.Reason = validateID(result.Chat, "oc_", "chat_id")
+	}
+	if detail.Reason != "" {
+		return bridge.Receipt{}, failure("SEND_UNCONFIRMED", detail)
+	}
+	return bridge.Receipt{ID: result.Message, Chat: result.Chat, Image: kind == "image"}, nil
 }
 
 const eventKey = "im.message.receive_v1"

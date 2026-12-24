@@ -70,6 +70,9 @@ func TestEarlyAuthorization(t *testing.T) {
 		}
 	}
 	check("trial", true)
+	if st := h.Do(ctx, bridge.Request{Op: "status"}); !st.Listening || st.Channel != "feishu" {
+		t.Fatal(st)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
 		t.Fatal("authorize sent a message")
 	}

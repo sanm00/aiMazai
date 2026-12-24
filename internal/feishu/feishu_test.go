@@ -67,7 +67,7 @@ contact)
  echo '{"ok":true,"data":{"users":[{"open_id":"ou_user","localized_name":"Chris"}]}}'
  ;;
 im)
- test "$2 $3 $4 $5 $6 $7 $8 $9" = "+messages-send --as bot --user-id ou_user --msg-type text --content"
+ test "$2 $3 $4 $5 $6 $7 $8 $9" = "+messages-send --as user --user-id ou_user --msg-type text --content"
  test "${10}" = "-"
  test "$(cat)" = '{"text":"hello"}'
  echo '{"ok":true,"data":{"message_id":"om_parent","chat_id":"oc_1"}}'
@@ -84,7 +84,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := Client{bin: path, bound: binding{"demo", "cli_demo", "ou_owner"}}
+	c := Client{bin: path, bound: binding{Profile: "demo", AppID: "cli_demo", Owner: "ou_owner"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	receipt, e := c.Send(ctx, bridge.Target{Name: "Chris"}, "hello", "req_test")

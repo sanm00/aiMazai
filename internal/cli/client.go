@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
@@ -18,14 +19,24 @@ import (
 func call(parent context.Context, path string, r bridge.Request) (bridge.Result, error) {
 	var res bridge.Result
 	limit := r.Wait + 35*time.Second
+	// Distinct wire operations prevent older services from granting or using
+	// unlimited authorization, even if they replace the daemon after a probe.
 	switch r.Op {
+	case "revoke":
+		if r.Ref != "" {
+			r.Op = "revoke_ref"
+		} else if r.All {
+			r.Op = "revoke_all"
+		}
 	case "authorize":
+		r.Op = "authorize_timed"
 		limit = 105 * time.Second // local dialog + subscription
 	case "ask":
-		// A v0.1.0 service prompts on "ask". Use a distinct wire operation
-		// even if the daemon changes between the status probe and delivery.
-		r.Op = "ask_prepared"
+		r.Op = "ask_timed"
 		limit = 35 * time.Second
+	}
+	if r.File != nil {
+		limit = 165 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
@@ -39,10 +50,22 @@ func call(parent context.Context, path string, r bridge.Request) (bridge.Result,
 		}
 		r.Proof = proof(key, r)
 	}
-	b, _ := json.Marshal(r)
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://local/", bytes.NewReader(b))
+	meta, err := json.Marshal(r)
 	if err != nil {
 		return res, err
+	}
+	url, body := "http://local/", meta
+	if r.File != nil {
+		url += "file"
+		body = r.File.Data
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	if r.File != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(fileHeader, base64.RawStdEncoding.EncodeToString(meta))
 	}
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer

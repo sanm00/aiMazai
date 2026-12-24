@@ -5,18 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
+
+	"mazai/internal/bridge"
+	"mazai/internal/settings"
 )
 
-// Only persist non-secret identifiers. User names may change independently.
-type binding struct {
-	Profile string `json:"profile"`
-	AppID   string `json:"app_id"`
-	Owner   string `json:"owner"`
-}
+type binding = settings.Binding
 
 type identity struct {
 	Profile, AppID, Identity, TokenStatus string
@@ -40,7 +36,9 @@ func (c *Client) who(ctx context.Context, role string) (identity, error) {
 	}
 	return id, nil
 }
-func (u identity) binding() binding { return binding{u.Profile, u.AppID, u.OnBehalfOf.OpenID} }
+func (u identity) binding() binding {
+	return binding{Profile: u.Profile, AppID: u.AppID, Owner: u.OnBehalfOf.OpenID}
+}
 
 func Discover(ctx context.Context) (*Client, error) {
 	bin, err := exec.LookPath("lark-cli")
@@ -77,78 +75,79 @@ func (c *Client) Verify(ctx context.Context) error {
 	return nil
 }
 
+// HasBinding checks the local record only. Doctor checks the current login.
+func HasBinding(cfg settings.Config) (bool, error) {
+	b, ok := cfg.Channels["feishu"]
+	if ok && (!profileName.MatchString(b.Profile) || b.AppID == "" || !openID.MatchString(b.Owner)) {
+		return false, errors.New("飞书绑定记录无效，请检查 ~/.mazai/config.json")
+	}
+	return ok, nil
+}
+
 func (c *Client) CheckBinding(dir string) (bool, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "feishu-binding.json"))
-	if os.IsNotExist(err) {
-		return false, nil
+	cfg, _, err := settings.Read(dir, "")
+	if err != nil {
+		return false, err
 	}
-	var b binding
-	if err != nil || json.Unmarshal(data, &b) != nil || b.Profile == "" || b.AppID == "" || !openID.MatchString(b.Owner) {
-		return false, errors.New("飞书绑定记录无法读取，请在本机检查 ~/.mazai/feishu-binding.json")
+	ok, err := HasBinding(cfg)
+	if err != nil || !ok {
+		return false, err
 	}
+	b := cfg.Channels[c.Name()]
 	if b != c.bound {
 		return false, ErrChanged
 	}
 	return true, nil
 }
 
-// No automatic switch on identity changes. Only 'init' may replace a binding.
+// Only init and channels add may replace a confirmed binding.
 func (c *Client) Bind(ctx context.Context, dir string, replace bool, confirm func(string) bool) error {
-	ok, err := c.CheckBinding(dir)
-	if ok {
-		return nil
-	}
-	if err != nil && !(replace && errors.Is(err, ErrChanged)) {
+	cfg, _, err := settings.Read(dir, "")
+	if err != nil {
 		return err
 	}
-	label := fmt.Sprintf("飞书账号 %q（%s），应用 %q", c.name, c.bound.Owner, c.bound.AppID)
-	if err != nil {
-		label = "将替换原绑定。" + label
-	}
-	if !confirm(label) {
-		return errors.New("未确认，保留原有状态")
+	old, exists := cfg.Channels[c.Name()]
+	if !exists || old != c.bound {
+		if exists && !replace {
+			return ErrChanged
+		}
+		label := fmt.Sprintf("飞书账号 %q（%s），应用 %q", c.name, c.bound.Owner, c.bound.AppID)
+		if exists {
+			label = "将替换原绑定。" + label
+		}
+		if !confirm(label) {
+			return errors.New("未确认，保留原有状态")
+		}
+	} else if !replace {
+		return nil
 	}
 	if err := c.Verify(ctx); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".binding-*")
-	if err != nil {
-		return err
+	if len(cfg.Channels) == 0 {
+		cfg.Default = c.Name()
 	}
-	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(c.bound)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), filepath.Join(dir, "feishu-binding.json"))
+	cfg.Channels[c.Name()] = c.bound
+	return cfg.Save(dir)
 }
 
 // Preflight never starts a listener or sends a message. Do not report actual
 // directory visibility or remote delivery based on a dry run.
-func (c *Client) Doctor(ctx context.Context, dir string) error {
-	fmt.Println("飞书用户与机器人属于同一应用")
-	if c.refresh {
-		fmt.Println("用户令牌待刷新，实际搜索可能需要重新登录")
-	}
-	ok, err := c.CheckBinding(dir)
+func (c *Client) Doctor(ctx context.Context, dir string) (bridge.Diagnosis, error) {
+	report := bridge.Diagnosis{Channel: c.Name(), Refresh: c.refresh, Checks: make(map[string]bool)}
+	bound, err := c.CheckBinding(dir)
 	if err != nil {
-		return err
+		return report, err
 	}
-	if ok {
-		fmt.Println("本机绑定与当前身份一致")
-	} else {
-		fmt.Println("尚未绑定，请在本机运行 mazai init")
-	}
+	report.Bound = bound
 	checks := []struct {
 		label, role string
 		args        []string
 	}{
-		{"查人", "user", []string{"contact", "+search-user", "--as", "user", "--query", "mazai-preflight", "--exclude-external-users"}},
-		{"机器人发送", "bot", []string{"im", "+messages-send", "--as", "bot", "--user-id", c.bound.Owner, "--text", "mazai-preflight"}},
-		{"单聊订阅", "bot", []string{"event", "consume", eventKey, "--as", "bot"}},
+		{"search", "user", []string{"contact", "+search-user", "--as", "user", "--query", "mazai-preflight", "--exclude-external-users"}},
+		{"send", "bot", []string{"im", "+messages-send", "--as", "bot", "--user-id", c.bound.Owner, "--text", "mazai-preflight"}},
+		{"send_user", "user", []string{"im", "+messages-send", "--as", "user", "--user-id", c.bound.Owner, "--text", "mazai-preflight"}},
+		{"ask", "bot", []string{"event", "consume", eventKey, "--as", "bot"}},
 	}
 	var failed bool
 	for _, check := range checks {
@@ -160,15 +159,12 @@ func (c *Client) Doctor(ctx context.Context, dir string) error {
 			Dry      bool `json:"dry_run"`
 			Identity string
 		}
-		if execErr != nil || json.Unmarshal(out, &r) != nil || !r.OK || !r.Dry || r.Identity != check.role {
-			fmt.Println(check.label, "预检失败")
-			failed = true
-		} else {
-			fmt.Println(check.label, "预检通过")
-		}
+		pass := execErr == nil && json.Unmarshal(out, &r) == nil && r.OK && r.Dry && r.Identity == check.role
+		report.Checks[check.label] = pass
+		failed = failed || !pass
 	}
 	if failed {
-		return errors.New("请检查 lark-cli 授权和版本")
+		return report, errors.New("请检查 lark-cli 授权和版本")
 	}
-	return c.Verify(ctx)
+	return report, c.Verify(ctx)
 }

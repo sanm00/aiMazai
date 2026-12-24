@@ -1,12 +1,22 @@
 package cli
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"mazai/internal/bridge"
+	"mazai/internal/settings"
 )
+
+func parse(args []string, input io.Reader) (bridge.Request, error) {
+	var c command
+	err := c.parse(args, input)
+	return c.Request, err
+}
 
 func TestParse(t *testing.T) {
 	t.Setenv("MAZAI_SESSION", "shared")
@@ -35,26 +45,26 @@ func TestHookSession(t *testing.T) {
 
 func TestOptionalConfig(t *testing.T) {
 	dir := t.TempDir()
-	cfg, d, err := readConfig(dir, "")
+	cfg, d, err := settings.Read(dir, "")
 	if err != nil || cfg.Default != "" || d != 24*time.Hour {
 		t.Fatal(cfg, d, err)
 	}
 	path := filepath.Join(dir, "config.json")
-	if _, _, err := readConfig(dir, path); err == nil {
+	if _, _, err := settings.Read(dir, path); err == nil {
 		t.Fatal("missing explicit config")
 	}
 	for _, raw := range []string{`{"timeout":"25h"}`, `{"feishu":{"owner":"ou_old"}}`, `{"secret":"forbidden"}`, `null`, `{"timeout":"0s"}`} {
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := readConfig(dir, ""); err == nil {
+		if _, _, err := settings.Read(dir, ""); err == nil {
 			t.Fatal(raw)
 		}
 	}
 	if err := os.WriteFile(path, []byte(`{"default_channel":"feishu","timeout":"3h"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, d, err = readConfig(dir, "")
+	cfg, d, err = settings.Read(dir, "")
 	if err != nil || cfg.Default != "feishu" || d != 3*time.Hour {
 		t.Fatal(cfg, d, err)
 	}
@@ -118,6 +128,61 @@ func TestParseAuthorize(t *testing.T) {
 	for _, args := range [][]string{{"ask", "--agent", "cursor", "--grant", "grant_x", "done"}, {"revoke", "--agent", "cursor", "--grant", "grant_x"}} {
 		if r, err := parse(args, nil); err != nil || r.Grant != "grant_x" || r.Session != "default" {
 			t.Fatal(r, err)
+		}
+	}
+}
+
+func TestTTLConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg, _, err := settings.Read(dir, "")
+	if err != nil || cfg.TTL != 24*time.Hour {
+		t.Fatal(cfg, err)
+	}
+	for _, v := range []string{`null`, `0`, `""`, `"0s"`, `"-2h"`, `"forever"`, `"90m"`} {
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"authorization_ttl":`+v+`}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, timeout, err := settings.Read(dir, "")
+		if v == `"90m"` {
+			if err != nil || cfg.TTL != 90*time.Minute || timeout != 24*time.Hour {
+				t.Fatal(cfg, err)
+			}
+		} else if err == nil {
+			t.Fatal(v)
+		}
+	}
+}
+
+func TestAuthorizationFlags(t *testing.T) {
+	t.Setenv("CODEX_THREAD_ID", "one")
+	if r, err := parse([]string{"authorize", "--renew"}, nil); err != nil || !r.Renew || r.Session != "one" {
+		t.Fatal(r, err)
+	}
+	if r, err := parse([]string{"revoke", "--all"}, nil); err != nil || !r.All || r.Session != "default" {
+		t.Fatal(r, err)
+	}
+	for _, args := range [][]string{{"revoke", "--all", "--session", "one"}, {"revoke", "--all", "--grant", "a"}, {"ask", "--renew", "q"}} {
+		if _, err := parse(args, nil); err == nil {
+			t.Fatal(args)
+		}
+	}
+}
+
+func TestCommandScopes(t *testing.T) {
+	t.Setenv("CODEX_THREAD_ID", "test")
+	for _, op := range []string{"auth", "authorize"} {
+		var c command
+		if err := c.parse([]string{op, "--json", "--agent", "codex", "--via", "feishu"}, nil); err != nil || !c.machine || c.Op != "authorize" || c.Session != "test" || c.Via != "feishu" {
+			t.Fatal(c, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"revoke", "--ref", "abcdef", "--session", "one"}, {"revoke", "--ref", "abcdef", "--all"}, {"revoke", "--ref="},
+		{"stop", "--session", "one"}, {"channels", "use", "feishu"}, {"channels", "set-default"}, {"channels", "remove", "one", "two"},
+		{"send", "--session", "x", "--to", "me", "test"}, {"logs", "--agent", "bad input"}, {"auth", "--via="},
+	} {
+		if _, err := parse(args, nil); err == nil {
+			t.Fatal(args)
 		}
 	}
 }
