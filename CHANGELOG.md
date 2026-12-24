@@ -2,13 +2,17 @@
 
 ## Unreleased
 
+## v0.3.0 (2026-12-24)
+
+### 飞书消息与文件
+
 - 飞书 `send --file` 和 `ask --file` 自动识别常见图片并在聊天中直接展示。图片消息确认后增加 `image_sent: true`，保留 `file_sent: true`。其他文件继续作为附件发送。
 - 飞书向同事发送消息和文件时自动使用本人身份，给自己发送及接收引用回复仍使用机器人身份。请同步更新后台服务，并检查用户发送权限。`doctor` 新增 `send_user` 预检。
 - 飞书查人、上传和发送失败时，服务日志增加失败阶段、回执异常原因及可用的 API 错误码、脱敏描述与追踪 ID。命令返回格式和重试行为保持不变。
 - 新增 `send --file` 和 `ask --file`，超过 16 KiB 的正文自动按原文发送 Markdown 附件。飞书附件上限为 30 MB。授权有效时引用文件后的文字提示即可接续。
 - `channels --json` 增加文件能力和大小上限。文件投递确认后返回 `file_sent: true`，提示发送失败时不要重复发文件。请同步更新客户端、服务和 Skill。
 
-### v0.3.0
+### 会话授权与渠道管理
 
 - `mazai init` 将本机绑定和偏好保存至 `~/.mazai/config.json`，兼容旧飞书绑定。用 `mazai config` 查看脱敏配置。
 - `mazai channels add|remove|set-default` 管理本地渠道，当前支持飞书。新增 `auth` 和 `demo`，保留 `authorize` 和离线 `serve`。
@@ -16,7 +20,12 @@
 - 会话授权和一次性授权默认 24 小时有效，支持配置 `authorization_ttl`。普通调用不续期。用 `mazai auth --renew` 在本机确认续期，或用 `mazai revoke --all` 撤销全部授权并停止等待。
 - `ask` 标明实际回复截止时间。授权过期后只通知本人。等待途中授权到期会返回 `AUTH_EXPIRED`，清除未交付的回复。
 - `mazai sessions` 列出有效授权和到期时间，`mazai channels` 列出已实现的 IM、绑定状态、监听状态和能力。两者支持 `--json`，均不会启动服务。
+- 配套 Skill 在处理 `ask` 回复前先在原会话展示飞书回复原文。
+
+### 升级说明
+
 - 从 v0.2.0 升级时，等现有任务结束再运行 `mazai stop`，替换 CLI 和 Skill，已有账号绑定可复用。
+- 下载适合本机的 Apple Silicon 或 Intel 压缩包，使用 `mazai-v0.3.0-SHA256SUMS` 校验。安装包未使用 Apple Developer ID 签名，未提交 Apple 公证。
 
 ## v0.2.0 (2026-12-24)
 

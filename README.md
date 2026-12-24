@@ -23,33 +23,33 @@
 | 收到回复后继续工作 | 飞书机器人有单聊收发权限，订阅了 `im.message.receive_v1`。原 Agent 会话保持运行并能调用 `mazai` |
 | 按姓名或企业邮箱发给同事 | 以你的飞书身份查人并发送，需要通讯录搜索和以用户身份发消息的权限。给自己发消息使用机器人身份 |
 
-当前源码支持飞书企业内部单聊，能发送文本和文件、接收文本回复。Mazai 不创建或唤醒 Agent 会话，也不会自动执行收到的文本。
+v0.3.0 支持飞书企业内部单聊，能发送文本和文件、接收文本回复。Mazai 不创建或唤醒 Agent 会话，也不会自动执行收到的文本。
 
 ## 安装正式版
 
-下载与你的 Mac 匹配的 **一个压缩包** 和 [SHA-256 校验文件](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-SHA256SUMS)，保存在同一目录。可以在苹果菜单的“关于本机”查看芯片型号。
+下载与你的 Mac 匹配的 **一个压缩包** 和 [SHA-256 校验文件](https://github.com/sanm00/aiMazai/releases/download/v0.3.0/mazai-v0.3.0-SHA256SUMS)，保存在同一目录。可以在苹果菜单的“关于本机”查看芯片型号。
 
-| Mac 芯片 | v0.2.0 下载 |
+| Mac 芯片 | v0.3.0 下载 |
 | --- | --- |
-| Apple Silicon（M 系列） | [mazai-v0.2.0-darwin-arm64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-arm64.tar.gz) |
-| Intel | [mazai-v0.2.0-darwin-amd64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.2.0/mazai-v0.2.0-darwin-amd64.tar.gz) |
+| Apple Silicon（M 系列） | [mazai-v0.3.0-darwin-arm64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.3.0/mazai-v0.3.0-darwin-arm64.tar.gz) |
+| Intel | [mazai-v0.3.0-darwin-amd64.tar.gz](https://github.com/sanm00/aiMazai/releases/download/v0.3.0/mazai-v0.3.0-darwin-amd64.tar.gz) |
 
-在两份文件所在目录打开终端。下面的命令按当前终端架构选择压缩包，校验通过后安装到 `~/.local/bin`。Apple Silicon 请使用原生终端。v0.2.0 未使用 Apple Developer ID 签名，也未提交 Apple 公证。
+在两份文件所在目录打开终端。下面的命令按当前终端架构选择压缩包，校验通过后安装到 `~/.local/bin`。Apple Silicon 请使用原生终端。v0.3.0 未使用 Apple Developer ID 签名，也未提交 Apple 公证。
 
 ```sh
 (
   set -eu
   arch=$(uname -m)
   if [ "$arch" = x86_64 ]; then arch=amd64; fi
-  pkg="mazai-v0.2.0-darwin-$arch"
-  awk -v file="$pkg.tar.gz" '$2 == file' mazai-v0.2.0-SHA256SUMS | shasum -a 256 -c -
+  pkg="mazai-v0.3.0-darwin-$arch"
+  awk -v file="$pkg.tar.gz" '$2 == file' mazai-v0.3.0-SHA256SUMS | shasum -a 256 -c -
   tar -xzf "$pkg.tar.gz"
   mkdir -p "$HOME/.local/bin"
   install -m 755 "$pkg/mazai" "$HOME/.local/bin/mazai"
 )
 ```
 
-看到压缩包校验结果为 `OK` 且安装无报错后，检查命令路径和版本。预期输出包含 `mazai v0.2.0`。
+看到压缩包校验结果为 `OK` 且安装无报错后，检查命令路径和版本。预期输出包含 `mazai v0.3.0`。
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -73,7 +73,7 @@ mazai --version
 
 ### 让 Agent 调用马仔
 
-> **从 v0.1.0 升级** 请等现有等待结束，再执行 `mazai stop`。用 v0.2.0 的 CLI 和 Skill 替换旧副本，重新加载 Skill。账号绑定会保留，服务将在下次使用时自动启动。
+> **从旧版升级** 请等现有等待结束，再执行 `mazai stop`。用 v0.3.0 的 CLI 和 Skill 替换旧副本，重新加载 Skill。账号绑定会保留，服务将在下次使用时自动启动。
 
 发行包已包含 [Mazai Skill](skills/mazai/SKILL.md)。以 Codex 为例，在**解压后的目录**或源码根目录执行下列命令，复制后重新加载 Skill。已有同名目录时命令会跳过复制，升级时请核对并更新已有副本。
 
@@ -91,7 +91,7 @@ test ! -e "$HOME/.agents/skills/mazai" && cp -R skills/mazai "$HOME/.agents/skil
 
 ### 直接使用 CLI
 
-以下示例使用 v0.3.0 源码版。使用 v0.2.0 发行包时，请将 `auth` 换成 `authorize`，将 `demo` 换成 `serve`，并去掉 `--json`。CLI 和 Skill 请使用同一版本。
+以下示例适用于 v0.3.0。CLI 和 Skill 请使用同一版本。
 
 需要在手机上继续任务时，在同一个 Codex 会话中先执行以下命令。它只申请交互权限，不发消息。
 
@@ -109,7 +109,7 @@ mazai send --agent codex --via feishu --to me "检查完成，无需回复。"
 mazai send --agent codex --via feishu --to 张三 --stdin < review.txt
 ```
 
-**文件与长正文（当前源码版）** 需要同时更新 CLI、服务和 Skill。飞书应用需有上传文件权限。运行 `mazai channels --json` 可查看 `file` 能力和 `max_file_bytes`。这些值表示适配器能力，实际上传权限需单独确认。
+**文件与长正文** 需要同时更新 CLI、服务和 Skill。飞书应用需有上传文件权限。运行 `mazai channels --json` 可查看 `file` 能力和 `max_file_bytes`。这些值表示适配器能力，实际上传权限需单独确认。
 
 ```sh
 mazai send --to 张三 --file review.pdf
@@ -153,7 +153,7 @@ reply req_... 继续修复
 
 ## 服务与日志
 
-以下新增命令需要 v0.3.0 构建或当前源码版。升级前请先让需要保留的等待结束，用 `mazai stop` 停止旧服务，再更新 CLI 和 Skill。
+升级前请先让需要保留的等待结束，用 `mazai stop` 停止旧服务，再更新 CLI 和 Skill。
 
 ```sh
 mazai channels

@@ -17,7 +17,7 @@ mazai --version
 
 ## 终端与 Agent
 
-以下命令适用于 v0.3.0 源码版。用 `mazai --help` 查看分组，用 `mazai ask --help` 查看参数。旧命令 `authorize` 仍等同于 `auth`，`serve` 仍可启动离线演示。
+以下命令适用于 v0.3.0。用 `mazai --help` 查看分组，用 `mazai ask --help` 查看参数。旧命令 `authorize` 仍等同于 `auth`，`serve` 仍可启动离线演示。
 
 日常命令在终端显示中文提示和表格，重定向或管道默认输出 JSON。Agent 应始终显式传 `--json`，用 `--agent` 标明调用方，用 `--stdin` 传正文。需要保留终端文本时可用 `--json=false`。前台服务、演示、帮助、版本和旧版 `session` 保留文本输出。绑定与移除仍需本机交互终端。
 
