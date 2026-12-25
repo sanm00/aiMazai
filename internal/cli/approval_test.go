@@ -2,174 +2,18 @@ package cli
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
+	"mazai/internal/agent"
 	"mazai/internal/bridge"
 	"mazai/internal/feishu"
 )
-
-// Exercise the real Feishu adapter through a fake executable, substituting
-// only the dialog function. There is no approval bypass in the built CLI.
-func TestEarlyAuthorization(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	fake, err := os.ReadFile("../../tests/fixtures/lark-cli.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(filepath.Join(dir, "lark-cli"), fake, 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", dir)
-	t.Setenv("PATH", dir+":/usr/bin:/bin")
-	ch, err := feishu.Discover(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	prompt := func(_ context.Context, session, project string) *bridge.Result {
-		if project != "review" || session == "" {
-			t.Fatal("missing dialog identity")
-		}
-		n++
-		if n == 1 {
-			return bridge.Error("ASK_DENIED")
-		}
-		return nil
-	}
-	fatal := make(chan error, 1)
-	h := newHub(ctx, ch, ch.Owner(), false, prompt, fatal)
-	ask := bridge.Request{Op: "ask", Session: "trial", Project: "review", Text: "continue?", Timeout: time.Hour}
-	check := func(s string, want bool) {
-		r := h.Do(ctx, bridge.Request{Op: "status", Session: s})
-		if r.Authorized == nil || *r.Authorized != want {
-			t.Fatal("wrong grant", s, r)
-		}
-	}
-	auth := bridge.Request{Op: "authorize", Session: "trial", Project: "review"}
-	check("trial", false)
-	if r := h.Do(ctx, auth); r.Code != "ASK_DENIED" {
-		t.Fatal(r)
-	}
-	for _, path := range []string{"asked", "listener"} {
-		if _, err := os.Stat(filepath.Join(dir, path)); !os.IsNotExist(err) {
-			t.Fatal("side effect before approval", path)
-		}
-	}
-	check("trial", false)
-	for range 2 {
-		if r := h.Do(ctx, auth); r.Status != "authorized" || r.Grant != "" || n != 2 {
-			t.Fatal(r, n)
-		}
-	}
-	check("trial", true)
-	if st := h.Do(ctx, bridge.Request{Op: "status"}); !st.Listening || st.Channel != "feishu" {
-		t.Fatal(st)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
-		t.Fatal("authorize sent a message")
-	}
-	r := h.Do(ctx, ask)
-	if r.Status != "waiting" || n != 2 {
-		t.Fatal(r, n)
-	}
-	check("trial", true)
-	w := h.Do(ctx, bridge.Request{Op: "wait", Session: "trial", ID: r.ID, Wait: 2 * time.Second})
-	if w.Status != "replied" || w.Content != "received" {
-		t.Fatal(w)
-	}
-	if r := h.Do(ctx, ask); r.Status != "waiting" || n != 2 {
-		t.Fatal("duplicate popup", r, n)
-	}
-	check("other", false)
-	other := ask
-	other.Session = "other"
-	auth.Session = "other"
-	if r := h.Do(ctx, auth); r.Status != "authorized" {
-		t.Fatal(r)
-	}
-	if r := h.Do(ctx, other); r.Status != "waiting" || n != 3 {
-		t.Fatal(r, n)
-	}
-	if r := h.Do(ctx, bridge.Request{Op: "revoke", Session: "trial"}); r.Status != "revoked" {
-		t.Fatal(r)
-	}
-	check("other", true)
-	check("trial", false)
-	if r := h.Do(ctx, ask); r.Status != "sent" || !r.NotificationOnly || r.ID != "" || n != 3 {
-		t.Fatal(r, n)
-	}
-	if data, err := os.ReadFile(filepath.Join(dir, "listener")); err != nil || string(data) != "started\n" {
-		t.Fatal("listener count", string(data), err)
-	}
-	select {
-	case e := <-fatal:
-		t.Fatal(e)
-	default:
-	}
-}
-
-type channelSpy struct {
-	bridge.Demo
-	sends atomic.Int32
-}
-
-func (s *channelSpy) Send(_ context.Context, t bridge.Target, text, key string) (bridge.Receipt, *bridge.Result) {
-	s.sends.Add(1)
-	return bridge.Receipt{ID: key, Chat: "demo"}, nil
-}
-
-func TestCancelPendingApproval(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	ch := &channelSpy{}
-	entered := make(chan struct{})
-	prompt := func(ctx context.Context, session, project string) *bridge.Result {
-		close(entered)
-		<-ctx.Done()
-		return nil // late GUI success must not grant
-	}
-	h := newHub(ctx, ch, "owner", false, prompt, make(chan error, 1))
-	question := bridge.Request{Session: "test", Op: "authorize"}
-	result := make(chan *bridge.Result, 1)
-	go func() { result <- h.Do(ctx, question) }()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal("no prompt")
-	}
-	if r := h.Do(ctx, question); r.Code != "ASK_IN_PROGRESS" {
-		t.Fatal(r)
-	}
-	if r := h.Do(ctx, bridge.Request{Op: "send", Session: "default", Text: "one", To: "me"}); r.Status != "sent" {
-		t.Fatal(r)
-	}
-	h.Do(ctx, bridge.Request{Op: "cancel", Session: "test"})
-	if r := <-result; r.Status != "cancelled" || ch.sends.Load() != 1 {
-		t.Fatal(r)
-	}
-	if *h.Do(ctx, bridge.Request{Op: "status", Session: "test"}).Authorized {
-		t.Fatal("late approval")
-	}
-}
-
-func TestApprovalErrors(t *testing.T) {
-	for _, code := range []string{"ASK_TIMEOUT", "ASK_PROMPT_UNAVAILABLE", "ASK_DENIED"} {
-		ch := &channelSpy{}
-		h := bridge.New(ch, "owner", false, func(context.Context, string, string) *bridge.Result { return bridge.Error(code) })
-		r := h.Do(context.Background(), bridge.Request{Op: "authorize", Session: "test"})
-		if r.Code != code || ch.sends.Load() != 0 {
-			t.Fatal(r)
-		}
-	}
-}
 
 func TestDialogSyntax(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/osacompile"); err != nil {
@@ -180,43 +24,134 @@ func TestDialogSyntax(t *testing.T) {
 	}
 }
 
-type flakySubscriber struct {
-	channelSpy
-	attempts atomic.Int32
-}
+type mockAgent struct{ reads atomic.Int32 }
 
-func (s *flakySubscriber) Listen(ctx context.Context, ready func(), receive func(bridge.Event)) error {
-	if s.attempts.Add(1) == 1 {
-		return errors.New("offline")
-	}
-	return s.Demo.Listen(ctx, ready, receive)
+func (a *mockAgent) Open(context.Context, string) (agent.Session, error) { return a, nil }
+func (a *mockAgent) Read(context.Context) (agent.Snapshot, error) {
+	a.reads.Add(1)
+	return agent.Snapshot{Project: "review", Turn: "same", Status: "inProgress"}, nil
 }
+func (a *mockAgent) Submit(context.Context, agent.Input) (string, error) { panic("unexpected submit") }
+func (a *mockAgent) Withdraw(context.Context, agent.Submission) error    { panic("unexpected withdrawal") }
+func (a *mockAgent) Close()                                              {}
 
-func TestSubscriptionFailure(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func TestLocalConsentBeforeSubscription(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ch := &flakySubscriber{}
-	prompts := 0
-	prompt := func(context.Context, string, string) *bridge.Result {
-		prompts++
+	dir := t.TempDir()
+	fixture, err := os.ReadFile("../../tests/fixtures/lark-cli.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lark-cli"), fixture, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	ch, err := feishu.Discover(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow := false
+	h := newHub(ctx, ch, ch.Owner(), false, func(_ context.Context, session, project string) *bridge.Result {
+		if session != "codex/one" || project != "review" {
+			t.Fatal(session, project)
+		}
+		if !allow {
+			return bridge.Error("CONNECT_DENIED")
+		}
 		return nil
+	}, make(chan error, 1))
+	defer h.Close()
+	h.Agents = map[string]agent.Adapter{"codex": &mockAgent{}}
+	r := bridge.Request{Op: "connect", Agent: "codex", Session: "one"}
+	if h.Do(ctx, r).Code != "CONNECT_DENIED" || h.Listening.Load() {
+		t.Fatal("pre-approval subscription")
 	}
-	h := newHub(ctx, ch, "owner", false, prompt, make(chan error, 1))
-	ask := bridge.Request{Op: "ask", Session: "a", Text: "test", Timeout: time.Minute}
-	auth := bridge.Request{Op: "authorize", Session: "a"}
-	if r := h.Do(ctx, auth); r.Code != "SUBSCRIPTION_FAILED" || ch.sends.Load() != 0 {
+	allow = true
+	if result := h.Do(ctx, r); result.Status != "connected" || !h.Listening.Load() {
+		t.Fatal(result)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
+		t.Fatal("unexpected send")
+	}
+	h.Do(ctx, bridge.Request{Op: "disconnect", All: true})
+	// Exercise CLI parsing, owner lookup, approval and payload encoding together.
+	t.Setenv("CODEX_THREAD_ID", "one")
+	const original = "  评审结论 **完整**\r\n\n<code> & 结尾  \n"
+	req, err := parse([]string{"send", "--to", "OWNER@example.com", "--stdin"}, strings.NewReader(original))
+	if err != nil {
+		t.Fatal(err)
+	}
+	allow = false
+	if got := h.Do(ctx, req); got.Code != "CONNECT_DENIED" {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
+		t.Fatal("sent before approval")
+	}
+	allow = true
+	if got := h.Do(ctx, req); got.Status != "sent" || got.Delivery != "confirmed" || got.Authorized == nil || !*got.Authorized {
+		t.Fatal(got)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "body"))
+	var sent struct{ Text string }
+	if err != nil || json.Unmarshal(data, &sent) != nil || sent.Text != original {
+		t.Fatal("changed body", err)
+	}
+	lines, err := os.ReadFile(filepath.Join(dir, "sends"))
+	if err != nil || string(lines) != "sent\n" {
+		t.Fatal("wrong message count", err)
+	}
+}
+
+func TestStatusAndDisconnectBySession(t *testing.T) {
+	t.Setenv("CODEX_THREAD_ID", "")
+	ctx := context.Background()
+	h := bridge.New(bridge.Demo{}, "owner", true, func(context.Context, string, string) *bridge.Result { return nil })
+	defer h.Close()
+	h.Agents = map[string]agent.Adapter{"codex": &mockAgent{}, "other": &mockAgent{}}
+	run := func(args ...string) *bridge.Result {
+		t.Helper()
+		req, err := parse(args, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Do(ctx, req)
+	}
+	for _, name := range []string{"codex", "other"} {
+		if r := run("connect", "--session", "one", "--agent", name); r.Status != "connected" {
+			t.Fatal(r)
+		}
+	}
+	check := func(code string, n int, args ...string) {
+		t.Helper()
+		r := run(append([]string{"disconnect", "--session", "one"}, args...)...)
+		remaining := len(run("sessions").Sessions)
+		if r.Code != code || code == "" && r.Status != "disconnected" || remaining != n {
+			t.Fatalf("%v: result %+v, remaining %d", args, r, remaining)
+		}
+	}
+	for _, env := range []string{"other-thread", ""} {
+		t.Setenv("CODEX_THREAD_ID", env)
+		if r := run("status", "--session", "one"); r.Code != "AMBIGUOUS_SESSION" {
+			t.Errorf("ambiguous status with env %q: %+v", env, r)
+		}
+		check("AMBIGUOUS_SESSION", 2)
+	}
+	explicit := run("status", "--session", "one", "--agent", "codex")
+	if explicit.Authorized == nil || !*explicit.Authorized || explicit.Ref == "" {
+		t.Fatal(explicit)
+	}
+	check("UNKNOWN_SESSION", 2, "--agent", "wrong")
+	check("", 1, "--agent", "other")
+	r := run("status", "--session", "one")
+	if r.Authorized == nil || !*r.Authorized || r.Agent != "codex" || r.Ref != explicit.Ref || r.Lifetime == nil {
+		t.Errorf("unique status: %+v", r)
+	}
+	check("", 0)
+	if r := run("status", "--session", "one"); r.Authorized == nil || *r.Authorized || r.Ref != "" {
 		t.Fatal(r)
 	}
-	if *h.Do(ctx, bridge.Request{Op: "status", Session: "a"}).Authorized {
-		t.Fatal("failed subscription granted access")
-	}
-	if r := h.Do(ctx, bridge.Request{Op: "send", Session: "a", Text: "hi", To: "me"}); r.Status != "sent" {
-		t.Fatal(r)
-	}
-	if r := h.Do(ctx, auth); r.Status != "authorized" {
-		t.Fatal(r)
-	}
-	if r := h.Do(ctx, ask); r.Status != "waiting" || prompts != 2 || ch.sends.Load() != 2 {
-		t.Fatal(r, prompts)
-	}
+	check("UNKNOWN_SESSION", 0)
 }

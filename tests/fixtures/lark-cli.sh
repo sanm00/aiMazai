@@ -21,10 +21,10 @@ case "$*" in
 esac
 case "$1" in
 event)
+ test "$2 $4 $5" = 'consume --as bot'
+ echo "[event] ready event_key=$3" >&2
+ test "$3" = im.message.receive_v1
  echo started >> "$HOME/listener"
- echo '[event] ready event_key=im.message.receive_v1' >&2
- while [ ! -f "$HOME/asked" ]; do sleep .05; done
- echo '{"type":"im.message.receive_v1","chat_type":"p2p","chat_id":"oc_chat","message_type":"text","sender_type":"user","sender_id":"ou_owner","message_id":"om_reply","reply_to":"om_ask","content":"received"}'
  cat >/dev/null;;
 contact)
  if [ -e "$HOME/fail-search" ]; then
@@ -33,6 +33,22 @@ contact)
  fi
  echo '{"ok":true,"data":{"users":[{"open_id":"ou_sam1","localized_name":"Sam","department":"test"},{"open_id":"ou_sam2","localized_name":"Sam","department":"sales","enterprise_email":"sam@example.com"},{"open_id":"ou_owner","localized_name":"Test","enterprise_email":"owner@example.com"}]}}';;
 im)
+ case "$2" in
+  +chat-search)
+   test "$3 $4 $5 $6" = '--as user --query Team'
+   test "$7 $8 $9" = '--disable-search-by-user --search-types private,public_joined'
+   echo '{"ok":true,"data":{"chats":[{"name":"Team","chat_id":"oc_team"}]}}'
+   exit 0;;
+  chats)
+   test "$3 $4 $5 $6" = 'get --as user --chat-id'
+   case "$7" in
+    oc_team) echo '{"ok":true,"data":{"name":"Team","chat_mode":"group","chat_status":"normal","external":false}}';;
+    oc_external) echo '{"ok":true,"data":{"chat_mode":"group","chat_status":"normal","external":true}}';;
+    oc_dm) echo '{"ok":true,"data":{"chat_mode":"p2p","chat_status":"normal","external":false}}';;
+    *) exit 1;;
+   esac
+   exit 0;;
+ esac
  if [ "$2" = "images" ]; then
   test "$3 $4 $6" = "create --as --data"
   test "$7" = '{"image_type":"message"}'
@@ -55,6 +71,14 @@ im)
   if [ -e "$HOME/fail-upload" ]; then exit 1; fi
   if [ -e "$HOME/drift" ]; then touch "$HOME/switched"; fi
   echo '{"ok":true,"data":{"file_key":"file_fixture"}}'
+  exit 0
+ fi
+ if [ "$5" = --chat-id ]; then
+  test "$2 $3 $4 $6" = '+messages-send --as user oc_team'
+  test "$9 ${10}" = '--content -'
+  if [ "$8" != text ]; then test "$(cat "$HOME/upload-role")" = user; fi
+  cat > "$HOME/group-$8"
+  echo '{"ok":true,"data":{"chat_id":"oc_team","message_id":"om_group"}}'
   exit 0
  fi
  role=user
@@ -89,9 +113,8 @@ im)
  echo sent >> "$HOME/sends"
  cat > "$HOME/body"
  if [ "$6" = "ou_owner" ]; then
-  touch "$HOME/asked"
   sleep .15
-  echo '{"data":{"chat_id":"oc_chat","message_id":"om_ask"},"ok":true}'
+  echo '{"data":{"chat_id":"oc_chat","message_id":"om_owner"},"ok":true}'
  else
   test "$6" = "ou_sam2"
   echo '{"chat_id":"oc_sales","message_id":"om_send"}'

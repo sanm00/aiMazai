@@ -17,7 +17,6 @@ import (
 )
 
 var errOffline = errors.New("马仔服务未运行")
-var errLegacy = errors.New("旧版服务不支持此操作，请确认没有待处理的等待后运行 mazai stop，再用新版客户端启动")
 
 // Probe without sending any user content. Only a missing or stale socket
 // permits startup. A broken connection after POST never causes a replay.
@@ -29,13 +28,10 @@ func probe(ctx context.Context, path string, r bridge.Request) error {
 		return err
 	}
 	if res.Status != "running" {
-		return errLegacy
+		return errors.New("本地服务未就绪")
 	}
 	if r.File != nil && res.MaxFileBytes == 0 {
-		return commandError{"FILE_UNSUPPORTED", errors.New("当前渠道或运行中的旧服务不支持文件发送")}
-	}
-	if (r.Op == "ask" || r.Op == "authorize") && (!res.RequestScoped || res.AuthorizationTTL == "") {
-		return errLegacy
+		return commandError{"FILE_UNSUPPORTED", errors.New("当前渠道不支持文件发送")}
 	}
 	return nil
 }
@@ -50,7 +46,7 @@ func ensureService(ctx context.Context, dir string, r bridge.Request) error {
 		return errors.New("离线演示未运行，请启动 mazai demo")
 	}
 	if r.Via != "" {
-		cfg, _, err := settings.Read(dir, "")
+		cfg, err := settings.Read(dir, "")
 		if err != nil {
 			return err
 		}

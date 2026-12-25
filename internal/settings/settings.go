@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-
 	"os"
 	"path/filepath"
 	"syscall"
@@ -20,11 +19,11 @@ type Binding struct {
 
 type Config struct {
 	Default          string             `json:"default_channel"`
-	Timeout          string             `json:"timeout"`
 	AuthorizationTTL string             `json:"authorization_ttl"`
+	IdleTimeout      string             `json:"idle_timeout"`
 	Channels         map[string]Binding `json:"channels"`
 	TTL              time.Duration      `json:"-"`
-	legacy           bool
+	Idle             time.Duration      `json:"-"`
 }
 
 func (c Config) Channel() string {
@@ -34,7 +33,7 @@ func (c Config) Channel() string {
 	return c.Default
 }
 
-func decode(data []byte, dst any) error {
+func decode(data []byte, dst *Config) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	var fields map[string]json.RawMessage
@@ -55,8 +54,8 @@ func privateFile(path string) bool {
 }
 
 // A custom --config is a preferences override, never a source of account identity.
-func Read(dir, file string) (Config, time.Duration, error) {
-	c := Config{Timeout: "24h", AuthorizationTTL: "24h"}
+func Read(dir, file string) (Config, error) {
+	c := Config{AuthorizationTTL: "24h", IdleTimeout: "30m", Channels: make(map[string]Binding)}
 	canonical := filepath.Join(dir, "config.json")
 	custom := file != "" && filepath.Clean(file) != canonical
 	optional := file == ""
@@ -65,52 +64,33 @@ func Read(dir, file string) (Config, time.Duration, error) {
 	}
 	data, err := os.ReadFile(file)
 	if err != nil && !(optional && os.IsNotExist(err)) {
-		return c, 0, err
+		return c, err
 	}
 	if err == nil {
 		if err := decode(data, &c); err != nil {
-			return c, 0, err
+			return c, err
 		}
 		if len(c.Channels) > 0 {
 			if custom {
-				return c, 0, errors.New("--config 只支持偏好设置，绑定必须使用本机 config.json")
+				return c, errors.New("--config 只支持偏好设置，绑定必须使用本机 config.json")
 			}
 			if !privateFile(file) {
-				return c, 0, errors.New("含绑定的 config.json 必须是本人的私有普通文件，权限 0600")
+				return c, errors.New("含绑定的 config.json 必须是本人的私有普通文件，权限 0600")
 			}
 		}
-	}
-	t, err := time.ParseDuration(c.Timeout)
-	if err != nil || t <= 0 || t > 24*time.Hour {
-		return c, 0, errors.New("timeout 须大于 0 且不超过 24h")
 	}
 	c.TTL, err = time.ParseDuration(c.AuthorizationTTL)
 	if err != nil || c.TTL <= 0 {
-		return c, 0, errors.New("authorization_ttl 须为正时长，例如 24h")
+		return c, errors.New("authorization_ttl 须为正时长，例如 24h")
 	}
-	if c.Channels == nil {
-		c.Channels = make(map[string]Binding)
-		if !custom {
-			// An explicit channels object, including {}, always supersedes legacy data.
-			legacy := filepath.Join(dir, "feishu-binding.json")
-			old, err := os.ReadFile(legacy)
-			if err == nil {
-				var b Binding
-				if !privateFile(legacy) || decode(old, &b) != nil {
-					return c, 0, errors.New("旧飞书绑定记录无法读取")
-				}
-				c.Channels["feishu"] = b
-				c.legacy = true
-			} else if !os.IsNotExist(err) {
-				return c, 0, err
-			}
-		}
+	c.Idle, err = time.ParseDuration(c.IdleTimeout)
+	if err != nil || c.Idle <= 0 {
+		return c, errors.New("idle_timeout 须为正时长，例如 30m")
 	}
-	return c, t, nil
+	return c, nil
 }
 
-// Mutations are serialized by the CLI. Never archive the old binding until
-// the complete replacement, including user-defined timeouts, is in place.
+// The CLI serializes mutations. Replace config.json atomically.
 func (c Config) Save(dir string) error {
 	dst := filepath.Join(dir, "config.json")
 	if st, err := os.Lstat(dst); err == nil && !st.Mode().IsRegular() {
@@ -136,17 +116,5 @@ func (c Config) Save(dir string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), dst); err != nil {
-		return err
-	}
-	if c.legacy {
-		old := filepath.Join(dir, "feishu-binding.json")
-		if _, e := os.Lstat(old + ".bak"); !os.IsNotExist(e) {
-			return errors.New("配置已保存，旧绑定备份已存在，保留原文件")
-		}
-		if err = os.Rename(old, old+".bak"); err != nil {
-			return errors.New("配置已保存，旧绑定文件未能归档")
-		}
-	}
-	return nil
+	return os.Rename(f.Name(), dst)
 }

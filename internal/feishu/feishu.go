@@ -3,12 +3,12 @@ package feishu
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -90,22 +90,31 @@ func (c *Client) recipient(ctx context.Context, t bridge.Target) (string, *bridg
 		return "", bridge.Error("IDENTITY_UNVERIFIED")
 	}
 	id := c.bound.Owner
-	if t.Name != "me" {
+	if t.Group == "" && t.Name == "me" {
+		return id, nil
+	}
+	var problem *bridge.Result
+	if t.Group != "" {
+		id, problem = c.group(ctx, t.Group)
+	} else {
 		var d directory
 		if detail := c.run(ctx, "search", &d, nil, "contact", "+search-user", "--as", "user", "--query", t.Name, "--exclude-external-users", "--format", "json"); detail.Reason != "" {
 			return "", failure("SEARCH_FAILED", detail)
 		}
-		var problem *bridge.Result
 		id, problem = d.resolve(t)
-		if problem != nil {
-			return "", problem
+	}
+	if problem != nil {
+		return "", problem
+	}
+	if c.Verify(ctx) != nil {
+		if ctx.Err() != nil {
+			return "", bridge.Error("INTERRUPTED")
 		}
-		if c.Verify(ctx) != nil {
-			if ctx.Err() != nil {
-				return "", bridge.Error("INTERRUPTED")
-			}
-			return "", bridge.Error("IDENTITY_UNVERIFIED")
-		}
+		return "", bridge.Error("IDENTITY_UNVERIFIED")
+	}
+	if t.Group == "" && id == c.bound.Owner && !t.OneWay {
+		// The hub must authorize the original session before sending to self.
+		return "", bridge.Error("SELF_RECIPIENT")
 	}
 	return id, nil
 }
@@ -175,8 +184,22 @@ func (c *Client) SendFile(parent context.Context, t bridge.Target, file bridge.F
 	return c.sendContent(ctx, id, kind, map[string]string{field: resource}, key)
 }
 
-func (c *Client) sendContent(ctx context.Context, id, kind string, content map[string]string, key string) (bridge.Receipt, *bridge.Result) {
-	body, _ := json.Marshal(content)
+// The CLI reads JSON on stdin. Escaping HTML characters here would inflate
+// code snippets up to sixfold before the channel applies its size limit.
+func encodeContent(content any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(content)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+func (c *Client) sendContent(ctx context.Context, id, kind string, content any, key string) (bridge.Receipt, *bridge.Result) {
+	body := encodeContent(content)
+	dest := "--user-id"
+	if chatID.MatchString(id) {
+		dest = "--chat-id"
+	}
 	var result struct {
 		Message string `json:"message_id"`
 		Chat    string `json:"chat_id"`
@@ -184,12 +207,15 @@ func (c *Client) sendContent(ctx context.Context, id, kind string, content map[s
 	// Keep the local request handle out of the IM process and network.
 	digest := sha256.Sum256([]byte("feishu:" + key))
 	key = hex.EncodeToString(digest[:16])
-	detail := c.run(ctx, "send_"+kind, &result, body, "im", "+messages-send", "--as", c.senderFor(id), "--user-id", id, "--msg-type", kind, "--content", "-", "--idempotency-key", key, "--format", "json")
+	detail := c.run(ctx, "send_"+kind, &result, body, "im", "+messages-send", "--as", c.senderFor(id), dest, id, "--msg-type", kind, "--content", "-", "--idempotency-key", key, "--format", "json")
 	if detail.Reason == "" {
 		detail.Reason = validateID(result.Message, "om_", "message_id")
 	}
 	if detail.Reason == "" {
 		detail.Reason = validateID(result.Chat, "oc_", "chat_id")
+		if dest == "--chat-id" && result.Chat != id {
+			detail.Reason = "invalid_chat_id"
+		}
 	}
 	if detail.Reason != "" {
 		return bridge.Receipt{}, failure("SEND_UNCONFIRMED", detail)
@@ -218,10 +244,12 @@ func parseEvent(line []byte) (bridge.Event, bool) {
 	}
 	return bridge.Event{ID: e.ID, Parent: e.Parent, Chat: e.Chat, Sender: e.Sender, Text: e.Content}, true
 }
+
 func (c *Client) Listen(parent context.Context, ready func(), receive func(bridge.Event)) error {
+	const key = eventKey
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	cmd := c.cmd(ctx, "event", "consume", eventKey, "--as", "bot")
+	cmd := c.cmd(ctx, "event", "consume", key, "--as", "bot")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -239,14 +267,13 @@ func (c *Client) Listen(parent context.Context, ready func(), receive func(bridg
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	defer cmd.Wait()
-	defer cancel()
+	defer func() { cancel(); cmd.Wait() }()
 	marked := make(chan struct{})
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		started := false
 		for sc.Scan() {
-			if !started && strings.Contains(sc.Text(), "[event] ready event_key="+eventKey) {
+			if !started && strings.Contains(sc.Text(), "[event] ready event_key="+key) {
 				close(marked)
 				started = true
 			}
@@ -263,9 +290,8 @@ func (c *Client) Listen(parent context.Context, ready func(), receive func(bridg
 	case <-time.After(30 * time.Second):
 		return errors.New("飞书订阅就绪超时")
 	}
-	return scan(stdout, receive)
-}
-func scan(stdout io.Reader, receive func(bridge.Event)) error {
+	stop := context.AfterFunc(ctx, func() { stdout.Close() })
+	defer stop()
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {

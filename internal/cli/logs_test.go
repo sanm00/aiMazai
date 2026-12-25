@@ -28,7 +28,7 @@ func TestFollowAndRotate(t *testing.T) {
 	}
 	defer l.close()
 	id := bridge.NewID()
-	l.event("ask", "waiting", id, "cursor")
+	l.event("connect", "connected", id, "cursor")
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	lines := make(logSink, 4)
@@ -45,7 +45,7 @@ func TestFollowAndRotate(t *testing.T) {
 			t.Fatal("missing log", want)
 		}
 	}
-	check("agent=cursor event=ask state=waiting")
+	check("agent=cursor event=connect state=connected")
 	l.event("request", "consumed", id, "cursor")
 	check("agent=cursor event=request state=consumed")
 	l.size = maxLogSize
@@ -75,32 +75,5 @@ func TestLogRejectsSymlinks(t *testing.T) {
 	}
 	if _, err = startLog(dir, "live"); err == nil {
 		t.Fatal("followed a symlink")
-	}
-}
-
-func TestProofScopedToRequestAndService(t *testing.T) {
-	dir := t.TempDir()
-	key, err := newResumeKey(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := bridge.Request{Op: "wait", ID: "req_a", Session: "default", Agent: "codex"}
-	want := proof(key, r)
-	for _, change := range []func(*bridge.Request){
-		func(x *bridge.Request) { x.ID = "req_b" },
-		func(x *bridge.Request) { x.Agent = "other" },
-		func(x *bridge.Request) { x.Op = "cancel" },
-		func(x *bridge.Request) { x.Session = "other" },
-		func(x *bridge.Request) { x.Grant = "grant_abc" },
-	} {
-		other := r
-		change(&other)
-		if bytes.Equal(proof(key, other), want) {
-			t.Fatal("reused proof")
-		}
-	}
-	next, err := newResumeKey(dir)
-	if err != nil || bytes.Equal(proof(next, r), want) {
-		t.Fatal("service secret did not rotate", err)
 	}
 }

@@ -1,4 +1,4 @@
-// Package bridge coordinates one IM account. No Agent process or model is started.
+// Package bridge coordinates one IM account. Agent and IM adapters are independent.
 package bridge
 
 import (
@@ -9,9 +9,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"mazai/internal/agent"
 )
 
-type Target struct{ Name, Department string }
+type Target struct {
+	Name, Department, Group string
+	OneWay                  bool
+}
 type Candidate struct {
 	Name       string `json:"name"`
 	Department string `json:"department"`
@@ -30,12 +35,12 @@ type Channel interface {
 	Name() string
 	Send(context.Context, Target, string, string) (Receipt, *Result)
 }
+
+type GroupChannel interface{ SupportsGroups() bool }
 type Subscriber interface {
 	Listen(ctx context.Context, ready func(), receive func(Event)) error
 }
 
-// IdentityVerifier lets an adapter recheck its local account before handing
-// a buffered reply to a waiter. Cancellation must remain possible meanwhile.
 type IdentityVerifier interface{ Verify(context.Context) error }
 
 type Diagnosis struct {
@@ -46,24 +51,22 @@ type Diagnosis struct {
 }
 
 type Request struct {
-	File                                                              *File `json:"file,omitempty"`
-	Ref                                                               string
-	Renew, All                                                        bool
-	Op, Via, Agent, Session, Project, To, Department, Text, ID, Grant string
-	Timeout, Wait                                                     time.Duration
-	Proof                                                             []byte `json:"proof,omitempty"`
+	File                                                      *File `json:"file,omitempty"`
+	Ref, Op, Via, Agent, Session, To, Department, Group, Text string
+	All, OneWay                                               bool
 }
 
-const reconnectGrace = 30 * time.Second
+// A direct recipient may resolve to the owner by name or email.
+func (r Request) MayConnect() bool {
+	return r.Op == "connect" || r.Op == "send" && r.Group == "" && !r.OneWay
+}
 
-// AskSelfOnly is returned before approval or delivery when a caller tries
-// to override the locally bound recipient of an interactive request.
-const AskSelfOnly = "ASK_SELF_ONLY"
+const Protocol = 6
 
 type Stats struct {
 	Uptime             int64 `json:"uptime_seconds"`
 	AuthorizedSessions int   `json:"authorized_sessions"`
-	Waiting            int   `json:"pending_requests"`
+	Protocol           int   `json:"protocol"`
 }
 
 // Diagnostic carries only sanitized, request-local metadata to the service log.
@@ -75,7 +78,6 @@ type Diagnostic struct {
 }
 
 type Result struct {
-	Ended        bool        `json:"ended,omitempty"`
 	Delivery     string      `json:"delivery,omitempty"`
 	Diagnostic   *Diagnostic `json:"-"`
 	ImageSent    bool        `json:"image_sent,omitempty"`
@@ -89,21 +91,14 @@ type Result struct {
 	Channel          string        `json:"channel,omitempty"`
 	Listening        bool          `json:"listening,omitempty"`
 	AuthorizationTTL string        `json:"authorization_ttl,omitempty"`
-	Grant            string        `json:"grant_id,omitempty"`
-	NotificationOnly bool          `json:"notification_only,omitempty"`
-	RequestScoped    bool          `json:"request_scoped,omitempty"`
-	Deadline         *time.Time    `json:"deadline,omitempty"`
-	ReconnectUntil   *time.Time    `json:"reconnect_until,omitempty"`
-	ReconnectSeconds int           `json:"reconnect_seconds,omitempty"`
-	Authorized       *bool         `json:"ask_authorized,omitempty"`
+	IdleTimeout      string        `json:"idle_timeout,omitempty"`
+	Authorized       *bool         `json:"connected,omitempty"`
 	Demo             bool          `json:"demo,omitempty"`
 	Status           string        `json:"status"`
-	ID               string        `json:"request_id,omitempty"`
-	Content          string        `json:"content,omitempty"`
 	Code             string        `json:"code,omitempty"`
 	Candidates       []Candidate   `json:"candidates,omitempty"`
-	Session          string        `json:"session,omitempty"`
-	Agent            string        `json:"agent,omitempty"`
+
+	Agent string `json:"agent,omitempty"`
 }
 
 func Error(code string) *Result { return &Result{Status: "error", Code: code} }
@@ -117,9 +112,7 @@ func randomID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// ApproveAsk is provided only by the local service. A nil result means
-// explicit approval and a ready reply subscription.
-type ApproveAsk func(ctx context.Context, session, project string) *Result
+type Approve func(ctx context.Context, session, project string) *Result
 
 // LogEvent receives fixed event names, states and optional sanitized diagnostics.
 type LogEvent func(event, state, id, agent string, detail *Diagnostic)
@@ -127,65 +120,37 @@ type LogEvent func(event, state, id, agent string, detail *Diagnostic)
 type Hub struct {
 	started          time.Time
 	AuthorizationTTL time.Duration // set before serving requests
+	IdleTimeout      time.Duration
 	Listening        atomic.Bool
 	Log              LogEvent // set before serving requests
-	approve          ApproveAsk
+	approve          Approve
 	prompting        map[string]context.CancelFunc
 	channel          Channel
 	owner            string
 	demo             bool
 	mu               sync.Mutex
-	grants           map[string]authorization
-	requests         map[string]*pending
-	seen             map[string]time.Time
+	Agents           map[string]agent.Adapter
+	connections      map[string]*connection
+	poll             time.Duration
+	closed           bool
+	workers          sync.WaitGroup
 }
 
-func New(ch Channel, owner string, demo bool, approve ApproveAsk) *Hub {
+func New(ch Channel, owner string, demo bool, approve Approve) *Hub {
 	return &Hub{started: time.Now(), channel: ch, owner: owner, demo: demo, approve: approve,
-		prompting: make(map[string]context.CancelFunc),
-		grants:    make(map[string]authorization), AuthorizationTTL: DefaultAuthorizationTTL,
-		requests: make(map[string]*pending), seen: make(map[string]time.Time)}
+		prompting: make(map[string]context.CancelFunc), connections: make(map[string]*connection),
+		AuthorizationTTL: DefaultAuthorizationTTL, IdleTimeout: 30 * time.Minute, poll: 2 * time.Second}
 }
 
-var AgentName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+var AgentName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,31}$")
+var SessionName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
 
-// The @ prefix cannot occur in an Agent name, so a named session can
-// never collide with a temporary conversation in the same account.
-func (r Request) scope() string {
-	if r.Grant != "" {
-		return "@" + r.Agent + "/" + r.Grant
-	}
-	return r.Agent + "/" + r.Session
-}
-
-var SessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
-
-func (h *Hub) Prune(now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.expireGrants(now)
-	for k, t := range h.seen {
-		if now.After(t) {
-			delete(h.seen, k)
-		}
-	}
-	for id, p := range h.requests {
-		p.expire(now)
-		if now.After(p.until.Add(time.Hour)) {
-			delete(h.requests, id)
-		}
-	}
-}
+func (r Request) scope() string { return r.Agent + "/" + r.Session }
 
 func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
-	defer func() {
-		if result != nil {
-			result.Demo = h.demo
-			result.Channel = h.channel.Name()
-		}
-	}()
-	if r.File != nil && r.Op != "ask" && r.Op != "send" {
-		return Error("INVALID_FILE")
+	defer func() { result.Demo = h.demo; result.Channel = h.channel.Name() }()
+	if ctx.Err() != nil {
+		return Error("INTERRUPTED")
 	}
 	if r.Via != "" && r.Via != h.channel.Name() {
 		return Error("CHANNEL_UNAVAILABLE")
@@ -196,74 +161,56 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	if !AgentName.MatchString(r.Agent) {
 		return Error("INVALID_AGENT")
 	}
-	if r.Session == "" || r.Op == "send" {
-		r.Session = "default"
+	if r.Op == "send" {
+		if r.All || r.Ref != "" || r.Group != "" && r.To != "" {
+			return Error("INVALID_ARGUMENT")
+		}
+		if r.To != "me" || r.OneWay {
+			_, result = h.send(ctx, r)
+			// A directory alias may identify the owner. Resolve before any upload.
+			if result.Code != "SELF_RECIPIENT" || !r.MayConnect() {
+				return result
+			}
+			r.To, r.Department = "me", ""
+		}
+		if r.Department != "" || r.File == nil && r.Text == "" {
+			return Error("INVALID_ARGUMENT")
+		}
+		return h.connect(ctx, r)
 	}
-	if r.Grant != "" && (r.Session != "default" || r.Op == "send") {
+	if r.OneWay || r.To != "" || r.Department != "" || r.Group != "" || r.File != nil || r.Text != "" {
 		return Error("INVALID_ARGUMENT")
 	}
-	if !SessionName.MatchString(r.Session) {
-		return Error("INVALID_SESSION")
+	if (r.All || r.Ref != "") && (r.Op != "disconnect" || r.All && r.Ref != "" || r.Session != "" && r.Session != "default") {
+		return Error("INVALID_ARGUMENT")
+	}
+	if r.Op == "connect" {
+		return h.connect(ctx, r)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ctx.Err() != nil {
-		return Error("INTERRUPTED")
-	}
 	now := time.Now()
-	h.expireGrants(now)
+	h.prune(now)
 	switch r.Op {
+	case "disconnect":
+		return h.disconnect(r)
 	case "sessions":
-		return &Result{Status: "running", Sessions: h.sessions(now)}
+		return &Result{Status: "running", Sessions: h.sessions(now), Stats: &Stats{Protocol: Protocol}}
 	case "status":
-		// Expiring a disconnected request can close its conversation grant.
-		counts := h.waiting(now)
-		g, allowed := h.grants[r.scope()]
-		res := &Result{
-			Status: "running", MaxFileBytes: h.maxFileBytes(), Channel: h.channel.Name(), Listening: h.Listening.Load(),
-			AuthorizationTTL: h.AuthorizationTTL.String(), Authorized: &allowed,
-			Agent: r.Agent, Session: r.Session, RequestScoped: true,
-			ReconnectSeconds: int(reconnectGrace / time.Second),
+		key, problem := h.sessionKey(r)
+		if problem != nil {
+			return problem
 		}
-		res.Stats = &Stats{Uptime: int64(now.Sub(h.started) / time.Second), AuthorizedSessions: len(h.grants)}
-		for _, n := range counts {
-			res.Waiting += n
-		}
-		if allowed {
-			life := g.lifetime(now)
+		c, ok := h.connections[key]
+		res := &Result{Status: "running", Agent: r.Agent, Authorized: &ok, Listening: h.Listening.Load(),
+			AuthorizationTTL: h.AuthorizationTTL.String(), IdleTimeout: h.IdleTimeout.String(), MaxFileBytes: h.maxFileBytes(),
+			Stats: &Stats{Uptime: int64(now.Sub(h.started) / time.Second), AuthorizedSessions: len(h.connections), Protocol: Protocol}}
+		if ok {
+			res.Agent, res.Ref = c.Agent, c.Ref
+			life := c.life(now)
 			res.Lifetime = &life
-			res.Ref = g.ref
 		}
 		return res
-	case "authorize":
-		return h.authorize(ctx, r)
-	case "revoke":
-		if r.Ref != "" {
-			if r.Session != "default" || r.All || r.Grant != "" {
-				return Error("INVALID_REVOCATION")
-			}
-			return h.revokeRef(r.Ref)
-		}
-		if r.All {
-			if r.Grant != "" || r.Session != "default" {
-				return Error("INVALID_REVOCATION")
-			}
-			h.revoke("")
-			return &Result{Status: "revoked"}
-		}
-		if r.Grant != "" {
-			if _, ok := h.grants[r.scope()]; !ok {
-				return Error("UNKNOWN_GRANT")
-			}
-		} else if r.Session == "default" {
-			return Error("SESSION_REQUIRED")
-		}
-		h.revoke(r.scope())
-		return &Result{Status: "revoked"}
-	case "ask", "send":
-		return h.send(ctx, r)
-	case "wait", "cancel", "request_status":
-		return h.resume(ctx, r)
 	default:
 		return Error("UNKNOWN_COMMAND")
 	}

@@ -34,7 +34,7 @@ type adapter struct {
 }
 
 var adapters = []adapter{
-	{name: "feishu", capabilities: []string{"send", "ask", "search", "file"}, maxFileBytes: feishu.MaxFileBytes, bound: feishu.HasBinding,
+	{name: "feishu", capabilities: []string{"send", "reply", "search", "file", "group"}, maxFileBytes: feishu.MaxFileBytes, bound: feishu.HasBinding,
 		open: func(ctx context.Context) (account, error) { return feishu.Discover(ctx) }},
 }
 
@@ -92,7 +92,7 @@ func (c command) setup(ctx context.Context, dir string) error {
 		}
 		defer lock.Close()
 	}
-	cfg, _, err := settings.Read(dir, "")
+	cfg, err := settings.Read(dir, "")
 	if err != nil {
 		return err
 	}
@@ -141,9 +141,9 @@ func (c command) setup(ctx context.Context, dir string) error {
 		fmt.Println("尚未绑定，请在本机运行 mazai init")
 	}
 	if report.Refresh {
-		fmt.Println("用户令牌待刷新，查人或向同事发送消息可能需要重新登录")
+		fmt.Println("用户令牌待刷新，查找收件人或向同事和群聊发送消息可能需要重新登录")
 	}
-	for _, key := range []string{"search", "send", "send_user", "ask"} {
+	for _, key := range []string{"search", "send", "send_user", "reply", "group"} {
 		if pass, ok := report.Checks[key]; ok {
 			if pass {
 				fmt.Println(key, "预检通过")

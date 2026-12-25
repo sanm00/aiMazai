@@ -55,9 +55,6 @@ func showList(ctx context.Context, dir, op string, asJSON bool) error {
 	} else if err != nil {
 		return err
 	}
-	if res.Code == "UNKNOWN_COMMAND" || (op == "status" && res.Status == "running" && res.Channel == "") {
-		return errLegacy
-	}
 	if res.Status != "running" && res.Status != "stopped" {
 		return errors.New("无法读取服务状态")
 	}
@@ -74,12 +71,16 @@ func showList(ctx context.Context, dir, op string, asJSON bool) error {
 			fmt.Println("暂无有效授权")
 			return nil
 		}
-		fmt.Fprintln(w, "AGENT\tREF\tCHANNEL\tKIND\tWAITING\tEXPIRES AT\tREMAINING")
+		fmt.Fprintln(w, "AGENT\tREF\tCHANNEL\tSTATE\tAUTH EXPIRES\tREMAINING\tIDLE EXPIRES")
 		for _, r := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", r.Agent, r.Ref, r.Channel, r.Kind, r.Waiting, r.ExpiresAt.Format(time.RFC3339), time.Duration(r.RemainingSeconds)*time.Second)
+			idle := "-"
+			if r.IdleExpiresAt != nil {
+				idle = r.IdleExpiresAt.Format(time.RFC3339)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Agent, r.Ref, r.Channel, r.State, r.ExpiresAt.Format(time.RFC3339), time.Duration(r.RemainingSeconds)*time.Second, idle)
 		}
 	} else {
-		cfg, _, err := settings.Read(dir, "")
+		cfg, err := settings.Read(dir, "")
 		if err != nil {
 			return err
 		}

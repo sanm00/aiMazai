@@ -2,7 +2,7 @@
 
 欢迎改进文档、复现问题或实现新的 IM 渠道。请先阅读[使用手册](docs/usage.md)与[模块说明](docs/development.md)。
 
-本仓库只维护通用 CLI、本地服务、共享 Skill 和 IM 渠道适配器。宿主原生插件及其专用会话接续逻辑放在独立项目中。详见[项目范围](docs/development.md#项目范围)。
+本仓库只维护通用 CLI、本地服务、共享 Skill、Agent 和 IM 适配器。宿主原生插件放在独立项目中。详见[项目范围](docs/development.md#项目范围)。
 
 ## 报告问题
 
@@ -22,6 +22,6 @@
 
 ## English
 
-This repository maintains the shared CLI, local service, Skill and IM adapters. Develop native agent plugins and host-specific session resumption in separate projects.
+This repository maintains the shared CLI, local service, Skill, agent and IM adapters. Develop native agent plugins in separate projects.
 
 Use the offline demo and synthetic messages to reproduce problems. Remove personal data, credentials and private repository details. For sensitive reports see [SECURITY.md](SECURITY.md). Keep each PR focused, include a regression test for behavior changes, and update the docs and changelog as needed. Run `make fmt` and `make check` on macOS and describe any untested paths. Tests must work without live Feishu credentials.

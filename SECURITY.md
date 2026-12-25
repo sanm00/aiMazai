@@ -6,21 +6,16 @@
 
 请通过私密渠道提供版本、影响范围和使用合成数据的最小复现步骤。不要附带真实凭据、完整登录状态、飞书消息、联系人、绑定文件或客户代码。
 
-## 信任边界
+## 授权边界
 
-- 演示请显式指定 `--via demo`。绑定后 auth、send 和 ask 会按需启动真实服务。真实服务只监听本地 Unix 套接字。运行目录权限为 0700，含绑定的 config.json、旧绑定备份和套接字权限为 0600。任务开始时由 auth 申请本机授权。稳定会话可复用，缺少稳定 ID 时，每次本机批准签发一个限时的多轮对话编号。持有编号且能在同一系统账号调用 CLI 的进程可能冒用该对话。编号可能出现在进程参数、命令历史和宿主工具记录中。请勿分享、外发或跨任务复用，接管时用 `cancel --grant` 结束对话。授权默认 24 小时后失效，仅保存在服务内存，飞书回复不能创建或授权会话。过期会阻止交付未读回复，无法防止同权限进程在有效期内冒用会话。列表仅显示随机授权标识。
-- Agent 名称由客户端声明，用于标识来源和区分会话。它不能证明调用者身份。日志会记录该名称，请勿使用敏感值。
-- 带编号的 wait 和 cancel 由 CLI 自动使用私有 resume.key 校验，凭证不会传给飞书。不要共享请求编号。同一 macOS 用户下可读该文件或可调用 CLI 且知道请求编号的进程仍可能冒用来源和会话。不同信任域请用独立系统用户隔离。
-- 本地会话名用于路由。同一系统账号中的进程可能冒用已授权的会话名。请只在可信的 macOS 用户环境中使用，必要时通过单独系统用户或宿主沙箱隔离。服务端应从可信 PATH 启动。
-- 凭据由 lark-cli 管理。Mazai 不把凭据返回给客户端。拥有本机文件访问权或可自由运行 lark-cli 的 Agent 仍可能访问其他资源。不要把 Skill、提示词或进程分离当作系统级隔离。
-- 账号绑定后，同一系统用户下可访问 Mazai 的进程都能直接用 send 以你的飞书身份向同事发送正文和文件，服务不自动脱敏。发送前检查内容和接收人。命令行参数可能出现在历史或进程信息中，长文推荐通过 `--stdin` 传递。演示模式会在本机终端打印正文。
-- 发送前确认收件人、文件名和全部内容。客户端读取指定普通文件，服务仅接收文件名和字节。文件名和显式路径可能出现在本机进程参数中。马仔不记录文件名和内容，不创建附件临时文件。飞书上传和投递分两步，消息失败时文件可能已经上传。马仔不会撤回文件或自动重发。
-- 仅本人在原单聊引用原问题的文本才可交付。回复会进入 Agent 上下文，使用云模型时可能离开本机。Mazai 不执行文本，也无法拦截宿主行为。请保留高风险操作的本地审批。
-- 撤销会尝试取消未完成的工作，不能追回已经发出的内容或已交付的回复。切换账号前请退出服务。重新启动会清空会话授权和待处理消息，身份绑定保留。
-- `mazai revoke --session 会话名` 撤销交互授权，`mazai revoke --all` 可同时撤销全部授权和等待，`mazai stop` 关闭服务。以上操作都不能禁用后续单向发送。无有效授权且未传 `--grant` 时 ask 仍会向本人发送一次通知，不接收回复。显式使用无效的对话编号会拒绝发送。怀疑发生误用时，请先隔离相关进程或撤销飞书侧访问权限。先核对实际投递结果和应用登录状态，再决定是否重新绑定。
+- 本机同一用户、马仔进程及 PATH 上的程序属于信任范围。保管好 `~/.mazai` 和本机账号。Unix socket、线程 ID 和 `--agent` 不能认证同一用户下的进程。核对本机弹窗中的会话和目录。不要对不明请求授权。
+- 只让本人通过机器人单聊引用最新结果。外部消息不能指定线程、创建会话或自行续期。每次连接有独立的授权和队列。重启清除授权和待发送回复，不恢复远控。
+- `connect` 会外发当前任务的最终回答，默认的 `send --to me` 只发送指定正文或文件。两者都会自动外发后续匹配轮次的最终回答，包括其中的源码和路径。信息可能进入飞书和云端模型。马仔不自动识别回答内的所有秘密。敏感任务请勿连接。服务不主动外发内部推理、工具日志或整段历史。
+- 飞书凭据留在 lark-cli。只向 Codex 子进程转交必要环境变量。马仔不隔离同一用户可访问的钥匙串、文件或其他 CLI。单向发送独立于远控授权，同一用户下能执行命令的程序也能发送。对高敏感环境请使用隔离系统账号和受限工具。
+- 远程输入会以原会话的模型、沙箱和审批设置执行。马仔无法逐项拦截工具，也不代批。仅在限制写入、网络及高风险工具，且敏感动作需要本地审批的会话中使用。Skill 只负责引导调用。
+- 检测到本地输入后停止接续，但轮询、投递和宿主执行没有原子锁。断开、休眠、网络异常或进程崩溃不能保证已提交的消息被撤回。必要时在原宿主检查队列和正在执行的任务。
+- 事件标识在当前连接内去重。投递未知时不会自动重试。日志只记录固定状态、脱敏引用和有限的渠道诊断，分享前仍需检查。
 
-## Private reports
+## Security reporting
 
-Use the hosting platform's private vulnerability reporting channel if enabled. Otherwise, request a private contact from the maintainer without disclosing details. Include the affected version and a minimal reproduction with synthetic data. Never publish secrets, account identifiers, private source or real messages.
-
-Only run Mazai under a trusted OS account. Session names can be impersonated by other local processes with the same user privileges. After binding, local clients can send unredacted text and files to colleagues as you without a session grant. Revoking ask access or stopping the service does not disable one-way delivery. Keep temporary conversation grants private. A local process with the grant can reuse it until cancellation or expiry. An invalid explicit grant blocks sending. Without a grant or session approval, ask sends a one-way notification to the owner. Replies may enter a remote model's context. Keep host sandboxing and local approval for sensitive operations enabled. Stop the service before switching accounts.
+Report sensitive issues privately. Include versions and synthetic reproduction steps. Do not share credentials, real conversations or private identifiers. A connection can forward full final answers to Feishu and submit replies to your existing agent with its original permissions. Require local approval for risky actions. Disconnecting cannot guarantee cancellation of queued or running work.

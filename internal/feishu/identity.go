@@ -85,7 +85,7 @@ func HasBinding(cfg settings.Config) (bool, error) {
 }
 
 func (c *Client) CheckBinding(dir string) (bool, error) {
-	cfg, _, err := settings.Read(dir, "")
+	cfg, err := settings.Read(dir, "")
 	if err != nil {
 		return false, err
 	}
@@ -102,7 +102,7 @@ func (c *Client) CheckBinding(dir string) (bool, error) {
 
 // Only init and channels add may replace a confirmed binding.
 func (c *Client) Bind(ctx context.Context, dir string, replace bool, confirm func(string) bool) error {
-	cfg, _, err := settings.Read(dir, "")
+	cfg, err := settings.Read(dir, "")
 	if err != nil {
 		return err
 	}
@@ -147,7 +147,8 @@ func (c *Client) Doctor(ctx context.Context, dir string) (bridge.Diagnosis, erro
 		{"search", "user", []string{"contact", "+search-user", "--as", "user", "--query", "mazai-preflight", "--exclude-external-users"}},
 		{"send", "bot", []string{"im", "+messages-send", "--as", "bot", "--user-id", c.bound.Owner, "--text", "mazai-preflight"}},
 		{"send_user", "user", []string{"im", "+messages-send", "--as", "user", "--user-id", c.bound.Owner, "--text", "mazai-preflight"}},
-		{"ask", "bot", []string{"event", "consume", eventKey, "--as", "bot"}},
+		{"reply", "bot", []string{"event", "consume", eventKey, "--as", "bot"}},
+		{"group", "user", []string{"im", "+chat-search", "--as", "user", "--query", "mazai-preflight"}},
 	}
 	var failed bool
 	for _, check := range checks {

@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -71,8 +69,9 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 	}()
 	var ch bridge.Channel = bridge.Demo{Out: os.Stdout}
 	var active account
-	timeout := 24 * time.Hour
+
 	ttl := bridge.DefaultAuthorizationTTL
+	var idle time.Duration
 	owner := "local"
 	if *live {
 		if !background {
@@ -80,7 +79,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 				return err
 			}
 		}
-		cfg, t, err := settings.Read(dir, *file)
+		cfg, err := settings.Read(dir, *file)
 		if err != nil {
 			return err
 		}
@@ -100,22 +99,22 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		} else if err = active.Bind(parent, dir, false, confirm(parent)); err != nil {
 			return err
 		}
-		ch, owner, timeout, ttl = active, active.Owner(), t, cfg.TTL
+		ch, owner, ttl, idle = active, active.Owner(), cfg.TTL, cfg.Idle
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	fatal := make(chan error, 3)
 	prompt := func(ctx context.Context, label, project string) *bridge.Result {
-		return confirmAsk(ctx, label, project, ch.Name(), ttl)
+		return confirmConnect(ctx, label, project, ch.Name(), ttl)
 	}
 	h := newHub(ctx, ch, owner, !*live, prompt, fatal)
 	h.AuthorizationTTL = ttl
 	h.Log = log.writeEvent
-	key, err := newResumeKey(dir)
-	if err != nil {
-		return err
+	if *live {
+		h.IdleTimeout = idle
+		h.Agents = agentAdapters
 	}
-	defer os.Remove(filepath.Join(dir, "resume.key"))
+	defer h.Close()
 	path := filepath.Join(dir, "bridge.sock")
 	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSocket != 0 {
 		if err = os.Remove(path); err != nil {
@@ -144,39 +143,14 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 			cancel()
 			return
 		}
-		if needsProof(req) && !hmac.Equal(req.Proof, proof(key, req)) {
-			json.NewEncoder(w).Encode(bridge.Error("RESUME_DENIED"))
-			log.event("resume", "RESUME_DENIED", "", req.Agent)
-			return
-		}
-		switch req.Op {
-		case "ask_prepared", "ask_timed", "ask_conversation":
-			req.Op = "ask"
-		case "authorize_timed":
-			if req.Session == "default" || req.Session == "" {
-				json.NewEncoder(w).Encode(bridge.Error("UNKNOWN_COMMAND"))
-				return
-			}
-			req.Op = "authorize"
-		case "authorize_conversation":
-			req.Op = "authorize"
-		case "revoke_ref":
-			req.Op = "revoke"
-		case "revoke_all":
-			req.Op = "revoke"
-			req.All = true
-		}
-		if req.Op == "ask" && req.Timeout == 0 {
-			req.Timeout = timeout
-		}
 		result := h.Do(r.Context(), req)
 		switch req.Op {
-		case "wait", "cancel", "revoke", "authorize":
+		case "connect", "disconnect":
 			state := result.Status
 			if result.Code != "" {
 				state = result.Code
 			}
-			log.event(req.Op, state, result.ID, req.Agent)
+			log.event(req.Op, state, result.Ref, req.Agent)
 		}
 		json.NewEncoder(w).Encode(result)
 		if result.Code == "IDENTITY_UNVERIFIED" {
@@ -198,9 +172,9 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		os.Stdout.Close()
 	} else {
 		if *live {
-			fmt.Printf("%s 已就绪，请在任务开始时使用 mazai auth，完成时 ask 不弹窗。使用 mazai revoke 撤销授权，输入 quit 退出。\n", ch.Name())
+			fmt.Printf("%s 已就绪，在任务中使用 mazai connect，使用 mazai disconnect 断开，输入 quit 退出。\n", ch.Name())
 		} else {
-			fmt.Println("离线演示已就绪，不连接飞书。输入 reply req_... 回复内容 模拟回复，quit 退出。")
+			fmt.Println("离线演示已就绪，不连接飞书。只演示 send，输入 quit 退出。")
 		}
 		lines = consoleLines(ctx)
 	}
@@ -213,8 +187,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		case err := <-fatal:
 			log.event("service", "listener_failed", "", "service")
 			return err
-		case now := <-ticker.C:
-			h.Prune(now)
+		case <-ticker.C:
 			if active != nil {
 				if err := active.Verify(ctx); err != nil {
 					log.event("identity", "IDENTITY_UNVERIFIED", "", "service")
@@ -225,13 +198,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 			if !ok || line == "quit" {
 				return nil
 			}
-			parts := strings.SplitN(strings.TrimSpace(line), " ", 3)
-			switch {
-			case !*live && len(parts) == 3 && parts[0] == "reply":
-				h.Receive(bridge.Event{ID: bridge.NewID(), Chat: "local", Parent: parts[1], Sender: owner, Text: parts[2]})
-			default:
-				fmt.Println("命令无效")
-			}
+			fmt.Println("输入 quit 退出")
 		}
 	}
 }
@@ -253,8 +220,8 @@ func consoleLines(ctx context.Context) <-chan string {
 }
 
 // Send-only clients never need the event subscription. All approved sessions
-// share one listener that must be ready before the first question is sent.
-func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, prompt bridge.ApproveAsk, fatal chan<- error) *bridge.Hub {
+// share one listener that must be ready before the first connection is established.
+func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, prompt bridge.Approve, fatal chan<- error) *bridge.Hub {
 	type subscription struct {
 		ready, failed chan struct{}
 	}
@@ -279,13 +246,13 @@ func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, pro
 				h.Listening.Store(false)
 				select {
 				case <-s.ready:
-					// Losing a running subscriber invalidates outstanding asks.
+					// Losing a running subscriber invalidates active connections.
 					if ctx.Err() == nil {
 						fatal <- err
 					}
 				default:
-					// No question has been sent. Keep send usable and allow a
-					// future, explicitly approved ask to try subscribing again.
+					// Keep send usable and allow a
+					// future, explicitly approved connection to try subscribing again.
 					mu.Lock()
 					active = nil
 					close(s.failed)

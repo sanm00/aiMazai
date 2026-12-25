@@ -13,7 +13,7 @@ import (
 	"mazai/internal/cli"
 )
 
-var version = "dev"
+var version = "v1.0.0"
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

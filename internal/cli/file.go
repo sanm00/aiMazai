@@ -67,8 +67,7 @@ func (c *command) readText(in io.Reader) error {
 	return nil
 }
 
-// File bytes travel as a bounded binary body on a separate route. Older
-// services cannot misinterpret a file transfer as an ordinary text request.
+// File bytes travel as a bounded binary body on a separate route.
 const fileHeader = "X-Mazai-Request"
 
 func readRequest(w http.ResponseWriter, r *http.Request, req *bridge.Request) bool {
@@ -76,12 +75,12 @@ func readRequest(w http.ResponseWriter, r *http.Request, req *bridge.Request) bo
 		return false
 	}
 	switch r.URL.Path {
-	case "/":
+	case apiPath:
 		return json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(req) == nil && req.File == nil
-	case "/file":
+	case apiPath + "file":
 		meta, err := base64.RawStdEncoding.DecodeString(r.Header.Get(fileHeader))
 		if err != nil || len(meta) > 128<<10 || json.Unmarshal(meta, req) != nil ||
-			(req.Op != "send" && req.Op != "ask_timed" && req.Op != "ask_conversation") || req.Text != "" || req.File == nil ||
+			req.Op != "send" || req.Text != "" || req.File == nil ||
 			r.ContentLength <= 0 || r.ContentLength > bridge.FileLimit {
 			return false
 		}

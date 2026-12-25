@@ -1,6 +1,6 @@
 {
   "default_channel": "feishu",
-  "timeout": "24h",
   "authorization_ttl": "24h",
+  "idle_timeout": "30m",
   "channels": {}
 }

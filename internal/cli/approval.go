@@ -17,7 +17,7 @@ var dialog string
 
 // Everything after the script is data, never AppleScript source. No message
 // contents, model output or credentials are passed to the dialog.
-func confirmAsk(ctx context.Context, session, project, channel string, ttl time.Duration) *bridge.Result {
+func confirmConnect(ctx context.Context, session, project, channel string, ttl time.Duration) *bridge.Result {
 	ctx, cancel := context.WithTimeout(ctx, 65*time.Second)
 	defer cancel()
 	project = strings.Map(func(r rune) rune {
@@ -38,19 +38,19 @@ func confirmAsk(ctx context.Context, session, project, channel string, ttl time.
 	expires := time.Now().Add(ttl).Format("2006-01-02 15:04:05 -07:00")
 	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", dialog, "--", session, project, channel, duration, expires).Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		return bridge.Error("ASK_TIMEOUT")
+		return bridge.Error("CONNECT_TIMEOUT")
 	}
 	if err != nil {
-		return bridge.Error("ASK_PROMPT_UNAVAILABLE")
+		return bridge.Error("CONNECT_PROMPT_UNAVAILABLE")
 	}
 	switch strings.TrimSpace(string(out)) {
 	case "approved":
 		return nil
 	case "expired":
-		return bridge.Error("ASK_TIMEOUT")
+		return bridge.Error("CONNECT_TIMEOUT")
 	case "denied":
-		return bridge.Error("ASK_DENIED")
+		return bridge.Error("CONNECT_DENIED")
 	default:
-		return bridge.Error("ASK_PROMPT_UNAVAILABLE")
+		return bridge.Error("CONNECT_PROMPT_UNAVAILABLE")
 	}
 }
