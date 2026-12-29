@@ -9,13 +9,29 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"mazai/internal/agent"
 )
 
-type Adapter struct{}
+type Adapter struct{ binDir string }
+
+func (a Adapter) WithBinDir(dir string) agent.Adapter {
+	a.binDir = dir
+	return a
+}
+
+// The CLI and the service may have been launched by different hosts.
+func BinDir() string {
+	path, err := exec.LookPath("codex")
+	if err != nil || !filepath.IsAbs(path) {
+		return ""
+	}
+	return filepath.Dir(path)
+}
 
 var threadID = regexp.MustCompile("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")
 var errProtocol = errors.New("codex protocol unavailable")
@@ -28,13 +44,26 @@ type session struct {
 	seq    int
 }
 
-func (Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
+func (a Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 	if !threadID.MatchString(id) {
 		return nil, errProtocol
 	}
-	cmd := exec.Command("codex", "app-server", "--listen", "stdio://")
+	dir := a.binDir
+	if dir == "" {
+		dir = BinDir()
+	}
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.ContainsRune(dir, os.PathListSeparator) {
+		return nil, errProtocol
+	}
+	cmd := exec.Command(filepath.Join(dir, "codex"), "app-server", "--listen", "stdio://")
 	cmd.Env = []string{}
-	for _, key := range []string{"HOME", "USER", "LOGNAME", "LANG", "PATH", "TMPDIR"} {
+	// npm's codex launcher may also need the adjacent node executable.
+	path := dir
+	if inherited := os.Getenv("PATH"); inherited != "" {
+		path += string(os.PathListSeparator) + inherited
+	}
+	cmd.Env = append(cmd.Env, "PATH="+path)
+	for _, key := range []string{"HOME", "USER", "LOGNAME", "LANG", "TMPDIR"} {
 		if v, ok := os.LookupEnv(key); ok {
 			cmd.Env = append(cmd.Env, key+"="+v)
 		}
@@ -54,7 +83,7 @@ func (Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.0.0"}, "capabilities": params{"experimentalApi": true}}, nil)
+	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.1.0"}, "capabilities": params{"experimentalApi": true}}, nil)
 	if err == nil {
 		err = json.NewEncoder(s.input).Encode(params{"method": "initialized"})
 	}
@@ -147,12 +176,61 @@ func (s *session) queue(ctx context.Context) ([]queued, error) {
 }
 
 type item struct {
-	Type, ClientID, Text, Phase string
-	Content                     json.RawMessage
+	Type, ID, ClientID, Text, Phase, Delivery string
+	Content                                   json.RawMessage
+	Questions                                 []struct{ Title string }
 }
 type turn struct {
 	ID, Status string
 	Items      []item
+}
+
+// Codex encodes a question's tool name, call ID and index as a JSON string.
+// Track only questions already seen in this turn, never across snapshots.
+type pendingQuestions map[string]string
+
+func (pending pendingQuestions) add(it item) {
+	if it.ID == "" || it.Delivery != "async" {
+		return
+	}
+	for i, q := range it.Questions {
+		key, _ := json.Marshal([]any{"request_user_input_async", it.ID, i})
+		pending[string(key)] = q.Title
+	}
+}
+
+// A plain steer must still trigger local takeover. Match the entire structured
+// reply against outstanding questions before consuming any of them.
+func (pending pendingQuestions) consume(text string) bool {
+	if len(pending) == 0 {
+		return false
+	}
+	body, ok := strings.CutPrefix(strings.TrimSpace(text), "<send_user_message_question_reply>")
+	if !ok {
+		return false
+	}
+	body, ok = strings.CutSuffix(body, "</send_user_message_question_reply>")
+	if !ok {
+		return false
+	}
+	var replies []struct{ QuestionItemID, Question, Answer string }
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&replies) != nil || len(replies) == 0 || dec.Decode(new(any)) != io.EOF {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, r := range replies {
+		title, found := pending[r.QuestionItemID]
+		if !found || seen[r.QuestionItemID] || title != r.Question || r.Answer == "" {
+			return false
+		}
+		seen[r.QuestionItemID] = true
+	}
+	for key := range seen {
+		delete(pending, key)
+	}
+	return true
 }
 
 func (s *session) Read(ctx context.Context) (agent.Snapshot, error) {
@@ -173,11 +251,21 @@ func (s *session) Read(ctx context.Context) (agent.Snapshot, error) {
 		snap.Previous = page.Data[1].ID
 	}
 	var explicit bool
+	pending := make(pendingQuestions)
 	for i, it := range last.Items {
 		switch it.Type {
 		case "userMessage":
-			snap.Inputs = append(snap.Inputs, plainInput(it.ClientID, it.Content))
+			in := plainInput(it.ClientID, it.Content)
+			if len(snap.Inputs) == 0 || !pending.consume(in.Text) {
+				snap.Inputs = append(snap.Inputs, in)
+			}
 		case "agentMessage":
+			// Mid-turn questions and updates can also have phase=final_answer.
+			// They neither close a live turn nor qualify for delivery.
+			if it.Delivery == "async" || len(it.Questions) > 0 {
+				pending.add(it)
+				continue
+			}
 			// Codex allows a null phase. Only trust unmarked text at the end of a completed turn.
 			if it.Phase == "final_answer" {
 				explicit = true

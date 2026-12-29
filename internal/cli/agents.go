@@ -2,35 +2,74 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
+	"text/tabwriter"
 
 	"mazai/internal/agent"
 	"mazai/internal/agent/codex"
+	"mazai/internal/agent/dsh"
 )
 
-var agentAdapters = map[string]agent.Adapter{"codex": codex.Adapter{}}
+var deepseek = &dsh.Adapter{}
 
-func showAgents(machine bool) error {
+var agentAdapters = map[string]agent.Adapter{"codex": codex.Adapter{}, "deepseek": deepseek}
+
+func (c command) showAgents(home string) error {
 	type info struct {
 		Name      string `json:"agent"`
+		Status    string `json:"status"`
 		Installed bool   `json:"cli_found"`
+		Bridge    *bool  `json:"bridge_ready,omitempty"`
+	}
+	skill := true
+	for _, file := range skillFiles {
+		st, err := os.Stat(filepath.Join(home, ".agents", "skills", "mazai", file))
+		if err != nil || !st.Mode().IsRegular() {
+			skill = false
+			break
+		}
 	}
 	rows := make([]info, 0, len(agentAdapters))
 	for name := range agentAdapters {
-		_, err := exec.LookPath(name)
-		rows = append(rows, info{name, err == nil})
+		row := info{Name: name, Status: "uninitialized"}
+		if name == "deepseek" {
+			ready := dsh.Probe()
+			row.Bridge = &ready
+			_, e := exec.LookPath("dsh")
+			row.Installed = e == nil || desktopInstalled()
+			profile := desktopProfile(home)
+			if skill && pluginIntact(c.assets, profile, registeredArchive(profile)) {
+				row.Status = "offline"
+				if ready {
+					row.Status = "ready"
+				}
+			}
+		} else if name == "codex" {
+			row.Installed = codex.BinDir() != ""
+			if skill && row.Installed {
+				row.Status = "ready"
+			}
+		}
+		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	if machine {
+	if c.machine {
 		return writeJSON(rows)
 	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "AGENT\tINSTALLED\tSTATUS")
 	for _, r := range rows {
-		state := "未找到 CLI"
-		if r.Installed {
-			state = "已找到 CLI，连接时验证会话"
+		name, installed := r.Name, "no"
+		if name == "deepseek" {
+			name = "dsh"
 		}
-		fmt.Println(r.Name, state)
+		if r.Installed {
+			installed = "yes"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\n", name, installed, r.Status)
 	}
-	return nil
+	return w.Flush()
 }

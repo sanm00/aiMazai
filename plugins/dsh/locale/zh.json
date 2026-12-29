@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "mazai",
+    "description": "让马仔在任务完成后把结果发到你的飞书。引用最新通知回复，即可在原会话中继续任务。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

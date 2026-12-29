@@ -107,17 +107,20 @@ func showStatus(dir, version string, res bridge.Result, machine bool) error {
 	if res.Status == "running" {
 		fmt.Printf("  %s  %s", res.Channel, time.Duration(res.Uptime)*time.Second)
 	}
-	fmt.Printf("\n配置文件    %s\n默认渠道    %s\n渠道        已绑定 %d，监听中 %d\n会话        已连接 %d\n", path, cfg.Channel(), bound, listening, res.AuthorizedSessions)
+	fmt.Printf("\n配置文件    %s\n默认渠道    %s\n渠道        已绑定 %d，监听中 %d\n会话        已授权 %d\n", path, cfg.Channel(), bound, listening, res.AuthorizedSessions)
 	if res.Status == "stopped" {
 		if bound == 0 {
-			fmt.Println("请在本机运行 mazai init 绑定渠道")
+			fmt.Println("请在本机运行 mazai channels init feishu 绑定渠道")
 		} else {
 			fmt.Println("下次调用 connect 或 send 时自动启动")
 		}
 		return nil
 	}
 	fmt.Printf("当前会话    %s  ", res.Agent)
-	if *res.Authorized && res.Lifetime != nil {
+	if res.SessionAuthorized && res.Lifetime != nil {
+		if !*res.Authorized {
+			fmt.Print("未连接，已保留授权  ")
+		}
 		fmt.Printf("%s  已授权至 %s，剩余 %s\n", res.Ref, res.ExpiresAt.Format(time.RFC3339), time.Duration(res.RemainingSeconds)*time.Second)
 		if res.IdleExpiresAt != nil {
 			fmt.Printf("空闲断开    %s\n", res.IdleExpiresAt.Format(time.RFC3339))
@@ -201,7 +204,7 @@ func (c command) printResult(dir, version string, res bridge.Result) error {
 	case "connected":
 		fmt.Printf("已连接 %s  %s，有效至 %s\n", res.Agent, res.Ref, res.ExpiresAt.Format(time.RFC3339))
 	case "disconnected":
-		fmt.Println("已断开远程连接")
+		fmt.Println("已撤销授权并断开远程连接")
 	case "sent":
 		if res.Authorized != nil && *res.Authorized {
 			fmt.Printf("已发送，可引用回复至原会话 %s，授权至 %s\n", res.Ref, res.ExpiresAt.Format(time.RFC3339))

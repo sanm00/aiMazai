@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "mazai",
+    "description": "Get task results in Feishu. Quote the latest notification and reply to continue in the same DeepSeek Harness session.",
+    "detail": "docs/DETAIL.md"
+  }
+}

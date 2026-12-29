@@ -26,6 +26,7 @@ type submission struct{ key, text string }
 type fakeSession struct {
 	mu        sync.Mutex
 	snap      agent.Snapshot
+	readOnce  chan struct{}
 	submitted chan submission
 	withdrawn chan string
 }
@@ -36,6 +37,10 @@ func fixture() *fakeSession {
 func (s *fakeSession) Read(context.Context) (agent.Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.readOnce != nil {
+		close(s.readOnce)
+		s.readOnce = nil
+	}
 	return s.snap, nil
 }
 func (s *fakeSession) Submit(ctx context.Context, in agent.Input) (string, error) {
@@ -255,8 +260,13 @@ func TestIdleTimeoutAfterEachResult(t *testing.T) {
 	}
 	h.Receive(latest)
 	rows := h.Do(ctx, Request{Op: "sessions"}).Sessions
-	if len(rows) != 1 || rows[0].Ref != other.Ref || len(s.submitted) != 0 {
+	if len(rows) != 2 || len(s.submitted) != 0 {
 		t.Fatal("late reply or wrong connection expired")
+	}
+	for _, row := range rows {
+		if row.Ref == other.Ref && row.State == "authorized" || row.Ref == start.Ref && (row.State != "authorized" || row.IdleExpiresAt != nil) {
+			t.Fatal("wrong authorization after idle timeout", row)
+		}
 	}
 }
 
@@ -335,7 +345,7 @@ func TestNoHistoryOrUnmatchedOutput(t *testing.T) {
 			a.snap.Status = "completed"
 			mutation(&a.snap)
 			a.mu.Unlock()
-			waitFor(t, func() bool { return len(h.Do(ctx, Request{Op: "sessions"}).Sessions) == 0 })
+			waitFor(t, func() bool { return !*h.Do(ctx, Request{Op: "status", Session: "one"}).Authorized })
 			if len(out) != 0 {
 				t.Fatal("unrelated output")
 			}
@@ -516,7 +526,7 @@ func TestLocalEditEndsConnection(t *testing.T) {
 					Inputs: []agent.Input{{ClientID: msg.key, Text: "local"}}, Final: "private"}
 			}
 			s.mu.Unlock()
-			waitFor(t, func() bool { return len(h.Do(ctx, Request{Op: "sessions"}).Sessions) == 0 })
+			waitFor(t, func() bool { return !*h.Do(ctx, Request{Op: "status", Session: "one"}).Authorized })
 			h.Close()
 			if len(out) != 0 {
 				t.Fatal("forwarded a locally modified task")
@@ -635,7 +645,7 @@ func TestSelfSendTakeoverOrExpiryDiscardsWaitingReply(t *testing.T) {
 				e.Text = "/stop"
 				h.Receive(e)
 			}
-			waitFor(t, func() bool { return len(h.Do(context.Background(), Request{Op: "sessions"}).Sessions) == 0 })
+			waitFor(t, func() bool { return !*h.Do(context.Background(), Request{Op: "status", Session: "one"}).Authorized })
 			h.Close()
 			if len(s.submitted) != 0 || len(out) != 0 {
 				t.Fatal("connection did not close safely")

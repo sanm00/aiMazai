@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"mazai/internal/agent"
 	"mazai/internal/bridge"
@@ -24,16 +25,26 @@ func TestDialogSyntax(t *testing.T) {
 	}
 }
 
-type mockAgent struct{ reads atomic.Int32 }
+type mockAgent struct {
+	reads   atomic.Int32
+	done    atomic.Bool
+	replies chan agent.Input
+}
 
 func (a *mockAgent) Open(context.Context, string) (agent.Session, error) { return a, nil }
 func (a *mockAgent) Read(context.Context) (agent.Snapshot, error) {
 	a.reads.Add(1)
+	if a.done.Load() {
+		return agent.Snapshot{Project: "review", Turn: "same", Status: "completed", Final: "local confirmation"}, nil
+	}
 	return agent.Snapshot{Project: "review", Turn: "same", Status: "inProgress"}, nil
 }
-func (a *mockAgent) Submit(context.Context, agent.Input) (string, error) { panic("unexpected submit") }
-func (a *mockAgent) Withdraw(context.Context, agent.Submission) error    { panic("unexpected withdrawal") }
-func (a *mockAgent) Close()                                              {}
+func (a *mockAgent) Submit(_ context.Context, in agent.Input) (string, error) {
+	a.replies <- in
+	return "queue", nil
+}
+func (a *mockAgent) Withdraw(context.Context, agent.Submission) error { return nil }
+func (a *mockAgent) Close()                                           {}
 
 func TestLocalConsentBeforeSubscription(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -63,7 +74,16 @@ func TestLocalConsentBeforeSubscription(t *testing.T) {
 		return nil
 	}, make(chan error, 1))
 	defer h.Close()
-	h.Agents = map[string]agent.Adapter{"codex": &mockAgent{}}
+	host := &mockAgent{replies: make(chan agent.Input, 1)}
+	h.Agents = map[string]agent.Adapter{"codex": host}
+	assertNoSend := func() {
+		t.Helper()
+		for _, file := range []string{"sends", "posts"} {
+			if _, err := os.Stat(filepath.Join(dir, file)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected %s", file)
+			}
+		}
+	}
 	r := bridge.Request{Op: "connect", Agent: "codex", Session: "one"}
 	if h.Do(ctx, r).Code != "CONNECT_DENIED" || h.Listening.Load() {
 		t.Fatal("pre-approval subscription")
@@ -72,11 +92,10 @@ func TestLocalConsentBeforeSubscription(t *testing.T) {
 	if result := h.Do(ctx, r); result.Status != "connected" || !h.Listening.Load() {
 		t.Fatal(result)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
-		t.Fatal("unexpected send")
-	}
+	assertNoSend()
 	h.Do(ctx, bridge.Request{Op: "disconnect", All: true})
 	// Exercise CLI parsing, owner lookup, approval and payload encoding together.
+	t.Setenv("DSH_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", "one")
 	const original = "  评审结论 **完整**\r\n\n<code> & 结尾  \n"
 	req, err := parse([]string{"send", "--to", "OWNER@example.com", "--stdin"}, strings.NewReader(original))
@@ -87,21 +106,38 @@ func TestLocalConsentBeforeSubscription(t *testing.T) {
 	if got := h.Do(ctx, req); got.Code != "CONNECT_DENIED" {
 		t.Fatal(got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
-		t.Fatal("sent before approval")
-	}
+	assertNoSend()
 	allow = true
 	if got := h.Do(ctx, req); got.Status != "sent" || got.Delivery != "confirmed" || got.Authorized == nil || !*got.Authorized {
 		t.Fatal(got)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "body"))
-	var sent struct{ Text string }
-	if err != nil || json.Unmarshal(data, &sent) != nil || sent.Text != original {
+	data, err := os.ReadFile(filepath.Join(dir, "post-body"))
+	var sent struct {
+		Locale struct {
+			Content [][]struct{ Tag, Text string }
+		} `json:"zh_cn"`
+	}
+	if err != nil || json.Unmarshal(data, &sent) != nil || len(sent.Locale.Content) != 1 || len(sent.Locale.Content[0]) != 1 ||
+		sent.Locale.Content[0][0].Tag != "md" || sent.Locale.Content[0][0].Text != original {
 		t.Fatal("changed body", err)
 	}
-	lines, err := os.ReadFile(filepath.Join(dir, "sends"))
-	if err != nil || string(lines) != "sent\n" {
+	host.done.Store(true)
+	reply := bridge.Event{ID: "om_reply", Chat: "oc_chat", Sender: ch.Owner(), Parent: "om_post", Text: "继续"}
+	h.Receive(reply)
+	select {
+	case in := <-host.replies:
+		if in.Text != reply.Text || in.ClientID == "" {
+			t.Fatal(in)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("quoted post did not reach the original session")
+	}
+	lines, err := os.ReadFile(filepath.Join(dir, "posts"))
+	if err != nil || string(lines) != "ou_owner bot\n" {
 		t.Fatal("wrong message count", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sends")); !os.IsNotExist(err) {
+		t.Fatal("unexpected text resend")
 	}
 }
 

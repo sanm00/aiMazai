@@ -1,11 +1,11 @@
 ---
 name: mazai
-description: 用户明确要求用马仔、飞书或已配置的 IM 发消息、文件、评审原文，任务完成后通知本人、在手机上接续当前 Codex 会话，或查询马仔状态和日志时使用。普通任务不外发。
+description: 用户明确要求用马仔、飞书或已配置的 IM 发消息、文件、评审原文，任务完成后通知本人、在手机上接续当前 Codex 或 DeepSeek Harness（DSH）会话，或查询马仔状态和日志时使用。普通任务不外发。
 ---
 
 # AI 马仔
 
-使用本机 `mazai`，所有发送和连接命令带 `--json --agent {agent}`，填入真实宿主名称（如 codex、deepseek）。只处理用户明确指定的内容和收件人。不要读取凭据、查通讯录、调用 lark-cli、代点弹窗或修改绑定。
+使用本机 `mazai`。若 PATH 中未找到命令，使用一键安装的 `"$HOME/.local/bin/mazai"`。所有发送和连接命令带 `--json --agent {agent}`，按当前宿主填写，Codex 用 `codex`，DeepSeek Harness（DSH）用 `deepseek`。只处理用户明确指定的内容和收件人。不要读取凭据、查通讯录、调用 lark-cli、代点弹窗或修改绑定。
 
 ## 发送内容
 
@@ -16,10 +16,10 @@ description: 用户明确要求用马仔、飞书或已配置的 IM 发消息、
 
 ## 发给本人
 
-- 已有结果、上一条回答、测试消息、图片或文件，直接用 `mazai send --json --agent {agent} --to me --stdin`。文件或图片用 `--file 路径` 替换 `--stdin`。默认先本机授权，再发送并绑定回复。只发送指定原文，当前轮的本地发送确认不会再转发。不要提前调用 `connect`。
-- 「做完告诉我」等尚未产生结果的任务，Codex 在任务开始时调用 `mazai connect --json --agent codex`，中途提出时立即调用。仅 `status=connected` 表示已连接。继续任务，直接写完整最终回答，由服务转发，不另调 `send`。
-- 只有用户明确说「单向发送」「不用回复」时，才用 `send --to me --one-way`，不调用 `connect`。要求摘要不代表单向发送。使用其他 Agent 或缺少原会话时，说明暂不支持接续，未经用户明确同意不得降级。
-- 两种可回复流程均由 CLI 识别当前会话，禁止猜测或指定其他会话。本人引用最新消息的回复会作为原会话的新指令，后续远程轮次的最终回答自动外发，遵守原有审批边界。不要阻塞、轮询、重复连接或自动断开。用户要求结束或无法安全外发时，先用 `mazai disconnect --json --agent codex` 断开。
+- 已有结果、上一条回答、测试消息、图片或文件，直接用 `mazai send --json --agent {agent} --to me --stdin`。文件或图片用 `--file 路径` 替换 `--stdin`。首次需本机授权，之后可复用同一会话和目录的有效授权。只发送指定原文，当前轮的本地发送确认不会再转发。不要提前调用 `connect`。
+- 「做完告诉我」等尚未产生结果的任务，在任务开始时调用 `mazai connect --json --agent {agent}`，中途提出时立即调用。本地接管或空闲超时后保留授权，但每次新任务都要有用户明确的通知请求才可连接。`authorized=true` 本身不表示正在转发。仅 `status=connected` 表示已连接。继续任务，直接写完整最终回答，由服务转发，不另调 `send`。
+- 只有用户明确说「单向发送」「不用回复」时，才用 `send --to me --one-way`，不调用 `connect`。要求摘要不代表单向发送。使用其他 Agent、DSH 插件未就绪或缺少原会话时，说明暂不支持接续，未经用户明确同意不得降级。
+- 两种可回复流程均由 CLI 识别当前会话，禁止猜测或指定其他会话。中途通过宿主的问题卡片确认后，保持已有连接。本人引用最新消息的回复会作为原会话的新指令，后续远程轮次的最终回答自动外发，遵守原有审批边界。不要阻塞、轮询、重复连接或自动断开。用户要求结束或无法安全外发时，先用 `mazai disconnect --json --agent {agent}` 断开。
 
 ## 同事和群聊
 
@@ -32,4 +32,4 @@ description: 用户明确要求用马仔、飞书或已配置的 IM 发消息、
 
 ## 查询
 
-`mazai status --json` 查当前连接，`sessions` 查全部有效连接，`agents` 查适配器，`channels` 查渠道，`config` 查脱敏配置。日志使用 `mazai logs --json -n 50 --agent {agent}`。查询不启动服务。
+`mazai status --json` 查当前连接，`sessions` 查全部有效授权和连接状态，`agents` 查适配器，`channels` 查渠道，`config` 查脱敏配置。日志使用 `mazai logs --json -n 50 --agent {agent}`。查询不启动服务。

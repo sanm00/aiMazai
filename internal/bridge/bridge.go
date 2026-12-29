@@ -51,7 +51,8 @@ type Diagnosis struct {
 }
 
 type Request struct {
-	File                                                      *File `json:"file,omitempty"`
+	AgentBinDir                                               string `json:"agent_bin_dir,omitempty"`
+	File                                                      *File  `json:"file,omitempty"`
 	Ref, Op, Via, Agent, Session, To, Department, Group, Text string
 	All, OneWay                                               bool
 }
@@ -86,17 +87,19 @@ type Result struct {
 	*Stats
 	Message string `json:"message,omitempty"`
 	*Lifetime
-	Ref              string        `json:"ref,omitempty"`
-	Sessions         []SessionInfo `json:"sessions,omitempty"`
-	Channel          string        `json:"channel,omitempty"`
-	Listening        bool          `json:"listening,omitempty"`
-	AuthorizationTTL string        `json:"authorization_ttl,omitempty"`
-	IdleTimeout      string        `json:"idle_timeout,omitempty"`
-	Authorized       *bool         `json:"connected,omitempty"`
-	Demo             bool          `json:"demo,omitempty"`
-	Status           string        `json:"status"`
-	Code             string        `json:"code,omitempty"`
-	Candidates       []Candidate   `json:"candidates,omitempty"`
+	Ref               string        `json:"ref,omitempty"`
+	Sessions          []SessionInfo `json:"sessions,omitempty"`
+	Channel           string        `json:"channel,omitempty"`
+	Listening         bool          `json:"listening,omitempty"`
+	AuthorizationTTL  string        `json:"authorization_ttl,omitempty"`
+	IdleTimeout       string        `json:"idle_timeout,omitempty"`
+	Authorized        *bool         `json:"connected,omitempty"`
+	SessionAuthorized bool          `json:"authorized,omitempty"`
+	Reused            bool          `json:"reused,omitempty"`
+	Demo              bool          `json:"demo,omitempty"`
+	Status            string        `json:"status"`
+	Code              string        `json:"code,omitempty"`
+	Candidates        []Candidate   `json:"candidates,omitempty"`
 
 	Agent string `json:"agent,omitempty"`
 }
@@ -122,6 +125,7 @@ type Hub struct {
 	AuthorizationTTL time.Duration // set before serving requests
 	IdleTimeout      time.Duration
 	Listening        atomic.Bool
+	EnsureListening  func(context.Context) *Result
 	Log              LogEvent // set before serving requests
 	approve          Approve
 	prompting        map[string]context.CancelFunc
@@ -130,6 +134,7 @@ type Hub struct {
 	demo             bool
 	mu               sync.Mutex
 	Agents           map[string]agent.Adapter
+	grants           map[string]grant
 	connections      map[string]*connection
 	poll             time.Duration
 	closed           bool
@@ -138,7 +143,7 @@ type Hub struct {
 
 func New(ch Channel, owner string, demo bool, approve Approve) *Hub {
 	return &Hub{started: time.Now(), channel: ch, owner: owner, demo: demo, approve: approve,
-		prompting: make(map[string]context.CancelFunc), connections: make(map[string]*connection),
+		prompting: make(map[string]context.CancelFunc), grants: make(map[string]grant), connections: make(map[string]*connection),
 		AuthorizationTTL: DefaultAuthorizationTTL, IdleTimeout: 30 * time.Minute, poll: 2 * time.Second}
 }
 
@@ -204,11 +209,11 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 		c, ok := h.connections[key]
 		res := &Result{Status: "running", Agent: r.Agent, Authorized: &ok, Listening: h.Listening.Load(),
 			AuthorizationTTL: h.AuthorizationTTL.String(), IdleTimeout: h.IdleTimeout.String(), MaxFileBytes: h.maxFileBytes(),
-			Stats: &Stats{Uptime: int64(now.Sub(h.started) / time.Second), AuthorizedSessions: len(h.connections), Protocol: Protocol}}
-		if ok {
-			res.Agent, res.Ref = c.Agent, c.Ref
-			life := c.life(now)
-			res.Lifetime = &life
+			Stats: &Stats{Uptime: int64(now.Sub(h.started) / time.Second), AuthorizedSessions: len(h.grants), Protocol: Protocol}}
+		if g, granted := h.grants[key]; granted {
+			info := g.info(c, now)
+			res.Agent, res.Ref = info.Agent, info.Ref
+			res.SessionAuthorized, res.Lifetime = true, &info.Lifetime
 		}
 		return res
 	default:

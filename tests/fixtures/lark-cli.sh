@@ -76,7 +76,7 @@ im)
  if [ "$5" = --chat-id ]; then
   test "$2 $3 $4 $6" = '+messages-send --as user oc_team'
   test "$9 ${10}" = '--content -'
-  if [ "$8" != text ]; then test "$(cat "$HOME/upload-role")" = user; fi
+  if [ "$8" = file ] || [ "$8" = image ]; then test "$(cat "$HOME/upload-role")" = user; fi
   cat > "$HOME/group-$8"
   echo '{"ok":true,"data":{"chat_id":"oc_team","message_id":"om_group"}}'
   exit 0
@@ -106,6 +106,16 @@ im)
    exit 0
   fi
   echo '{"ok":true,"data":{"message_id":"om_file","chat_id":"oc_chat"}}'
+  exit 0
+ fi
+ if [ "$8" = post ]; then
+  echo "$6 $role" >> "$HOME/posts"
+  cat > "$HOME/post-body"
+  if [ -e "$HOME/bad-receipt" ]; then
+   echo '{"ok":true,"data":{"message_id":"om_post"}}'
+  else
+   echo '{"ok":true,"data":{"chat_id":"oc_chat","message_id":"om_post"}}'
+  fi
   exit 0
  fi
  test "$8" = "text"

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"mazai/internal/agent/dsh"
 	"mazai/internal/bridge"
 	"mazai/internal/settings"
 )
@@ -94,7 +95,7 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 				return err
 			}
 			if !bound {
-				return errors.New("请先在本机终端运行 mazai init 确认身份")
+				return errors.New("请先在本机终端运行 mazai channels init feishu 确认身份")
 			}
 		} else if err = active.Bind(parent, dir, false, confirm(parent)); err != nil {
 			return err
@@ -130,6 +131,10 @@ func serve(parent context.Context, dir string, args []string, background bool) (
 		return err
 	}
 	srv := http.Server{ReadTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if *live && r.URL.Path == dsh.VerifyPath {
+			deepseek.Verify(w, r)
+			return
+		}
 		var req bridge.Request
 		if !readRequest(w, r, &req) {
 			http.Error(w, "bad request", 400)
@@ -227,11 +232,8 @@ func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, pro
 	}
 	var mu sync.Mutex
 	var active *subscription
-	var h *bridge.Hub
-	approve := func(request context.Context, session, project string) *bridge.Result {
-		if problem := prompt(request, session, project); problem != nil {
-			return problem
-		}
+	h := bridge.New(ch, owner, demo, prompt)
+	h.EnsureListening = func(request context.Context) *bridge.Result {
 		if request.Err() != nil {
 			return bridge.Error("INTERRUPTED")
 		}
@@ -266,6 +268,9 @@ func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, pro
 		case <-sub.failed:
 			return bridge.Error("SUBSCRIPTION_FAILED")
 		case <-sub.ready:
+			if !h.Listening.Load() || ctx.Err() != nil {
+				return bridge.Error("SUBSCRIPTION_FAILED")
+			}
 			return nil
 		case <-ctx.Done():
 			return bridge.Error("SUBSCRIPTION_FAILED")
@@ -275,6 +280,5 @@ func newHub(ctx context.Context, ch bridge.Channel, owner string, demo bool, pro
 			return bridge.Error("SUBSCRIPTION_FAILED")
 		}
 	}
-	h = bridge.New(ch, owner, demo, approve)
 	return h
 }

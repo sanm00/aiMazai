@@ -30,3 +30,9 @@ jobs:
           make dist
           cd dist
           shasum -a 256 -c mazai-dev-SHA256SUMS
+          tar -xzf mazai-dev-darwin-arm64.tar.gz
+          tar -xzf mazai-dev-darwin-amd64.tar.gz
+          cmp mazai-dev-darwin-arm64/plugins/*.tgz mazai-dev-darwin-amd64/plugins/*.tgz
+          arch=$(uname -m)
+          if [ "$arch" = x86_64 ]; then arch=amd64; fi
+          python3 ../tests/unified-install.py "mazai-dev-darwin-$arch"

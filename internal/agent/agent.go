@@ -26,6 +26,8 @@ type Submission struct {
 }
 
 type Snapshot struct {
+	// Instance identifies a live host object when the host can replace it under the same ID.
+	Instance                               string
 	Project, Turn, Previous, Status, Final string
 	Inputs                                 []Input
 	Queue                                  []Submission

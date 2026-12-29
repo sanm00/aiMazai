@@ -12,7 +12,7 @@ import (
 const inboxLimit = 32
 
 // Only the newest confirmed notification of this connection is addressable.
-// Old receipts and grants are discarded together, including on restart.
+// An inactive grant has no connection and cannot accept any event.
 func (h *Hub) Receive(e Event) {
 	if e.Sender == "" || e.Sender != h.owner || e.Chat == "" || e.Parent == "" || e.ID == "" || len(e.Text) > TextLimit || strings.TrimSpace(e.Text) == "" {
 		return
@@ -93,25 +93,36 @@ func (h *Hub) verify(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
-func (h *Hub) setState(c *connection, state string) {
+func (h *Hub) setState(c *connection, state string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.setStateLocked(c, state)
+	return h.setStateLocked(c, state)
 }
 
-func (h *Hub) setStateLocked(c *connection, state string) {
+// Return false if another request retired this watcher before it could
+// reserve the next send or queue operation.
+func (h *Hub) setStateLocked(c *connection, state string) bool {
 	if c.ctx.Err() != nil {
-		return
+		return false
 	}
 
 	if c.State != state && h.Log != nil {
 		h.Log("turn", state, c.Ref, c.Agent, nil)
 	}
+	if state == "notifying" && c.delivery == nil {
+		c.delivery = make(chan struct{})
+	} else if state != "notifying" && c.delivery != nil {
+		// Successful sends leave this state only after binding early replies.
+		// A failed send revokes the grant and cancels the waiting request.
+		close(c.delivery)
+		c.delivery = nil
+	}
 	c.State = state
+	return true
 }
 
 // One worker per approved session. No channel, model or RPC I/O under Hub.mu.
-func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Snapshot) {
+func (h *Hub) watch(r Request, c *connection, s agent.Session) {
 	defer h.workers.Done()
 	defer s.Close()
 	ctx := c.ctx
@@ -162,12 +173,16 @@ func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Sna
 			reason = "expired"
 			return
 		}
+		if snap.Instance != c.current.Instance || snap.Project != c.current.Project {
+			reason = "session_changed"
+			return
+		}
 		if len(snap.Queue) > 0 && (len(snap.Queue) != 1 || outstanding.QueueID == "" || snap.Queue[0] != outstanding) {
 			reason = "local_takeover"
 			return
 		}
 		if outstanding.QueueID != "" {
-			if sameTurn(current, snap) {
+			if sameTurn(c.current, snap) {
 				if time.Since(submitted) > 30*time.Second {
 					reason = "unclaimed"
 					return
@@ -176,16 +191,19 @@ func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Sna
 			}
 			// Only one new turn containing exactly the input we submitted may leave
 			// the Mac. Another user item, including steer, invalidates the binding.
-			if snap.Project != current.Project || snap.Previous != current.Turn || len(snap.Inputs) != 1 || snap.Inputs[0] != outstanding.Input {
+			if snap.Previous != c.current.Turn || len(snap.Inputs) != 1 || snap.Inputs[0] != outstanding.Input {
 				reason = "local_takeover"
 				return
 			}
-			current = snap
 			outstanding = agent.Submission{}
 			notified = false
 			interrupted = time.Time{}
-			h.setState(c, "running")
-		} else if !sameTurn(current, snap) {
+			// Record the claimed remote turn before allowing a local handoff.
+			h.mu.Lock()
+			c.current = agent.Snapshot{Instance: snap.Instance, Project: snap.Project, Turn: snap.Turn, Inputs: snap.Inputs}
+			h.setStateLocked(c, "running")
+			h.mu.Unlock()
+		} else if !sameTurn(c.current, snap) {
 			reason = "local_takeover"
 			return
 		}
@@ -228,11 +246,23 @@ func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Sna
 			}
 			// Recheck after potentially slow IM identity validation.
 			latest, err := s.Read(ctx)
-			if err != nil || !sameTurn(current, latest) || latest.Status != "completed" || latest.Final != snap.Final || len(latest.Queue) != 0 || ctx.Err() != nil {
+			if err != nil || ctx.Err() != nil || latest.Instance != c.current.Instance || latest.Project != c.current.Project || latest.Turn == "" {
 				reason = "session_changed"
 				return
 			}
-			h.setState(c, "notifying")
+			// Local input during verification has the same effect as input
+			// observed at the start of a poll: discard the result, keep approval.
+			if !sameTurn(c.current, latest) || len(latest.Queue) != 0 {
+				reason = "local_takeover"
+				return
+			}
+			if latest.Status != "completed" || latest.Final != snap.Final {
+				reason = "session_changed"
+				return
+			}
+			if !h.setState(c, "notifying") {
+				return
+			}
 			var res *Result
 			receipt, res = h.send(ctx, Request{Op: "notify", Agent: r.Agent, To: "me", Text: snap.Final})
 			if res.Status != "sent" {
@@ -252,7 +282,7 @@ func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Sna
 			notified = true
 		}
 		if text != "" {
-			if ctx.Err() != nil || !time.Now().Before(c.ExpiresAt) {
+			if !time.Now().Before(c.ExpiresAt) || !h.setState(c, "queued") {
 				reason = "expired"
 				return
 			}
@@ -263,7 +293,6 @@ func (h *Hub) watch(r Request, c *connection, s agent.Session, current agent.Sna
 				reason = "delivery_unknown"
 				return
 			}
-			h.setState(c, "queued")
 		}
 	}
 }
@@ -275,7 +304,7 @@ func (h *Hub) withdraw(r Request, c *connection, s agent.Session, sub agent.Subm
 	defer cancel()
 	err := s.Withdraw(ctx, sub)
 	if err != nil {
-		if fresh, e := h.Agents[r.Agent].Open(ctx, r.Session); e == nil {
+		if fresh, e := h.adapter(r).Open(ctx, r.Session); e == nil {
 			defer fresh.Close()
 			err = fresh.Withdraw(ctx, sub)
 		}

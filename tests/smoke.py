@@ -64,7 +64,9 @@ def service(env, *flags, bind=False, command="serve"):
 
 
 def demo(env):
-    assert request(env, "agents")[0]["agent"] == "codex"
+    codex, dsh = request(env, "agents")
+    assert codex["agent"] == "codex"
+    assert dsh["agent"] == "deepseek" and dsh["bridge_ready"] is False
     for old in ("ask", "wait", "auth", "cancel", "revoke"):
         assert request(env, old, code=2)["code"] == "INVALID_ARGUMENT"
     assert request(env, "connect", "--agent", "other", code=1)["code"] == "AGENT_UNSUPPORTED"
@@ -72,6 +74,29 @@ def demo(env):
         assert request(env, "send", "--to", "me", "--one-way", "hi")["status"] == "sent"
         assert request(env, "connect", code=1)["code"] == "AGENT_UNSUPPORTED"
         assert request(env, "sessions") == []
+
+
+def markdown(env, home):
+    args = ("send", "--to", "me", "--one-way", "--stdin")
+    text = "**完成**\r\n\r\n- [x] 测试  \n- `a < b && b > c`\n"
+    post = {"zh_cn": {"content": [[{"tag": "md", "text": text}]]}}
+    sent = request(env, *args, data=text)
+    assert sent["delivery"] == "confirmed" and not sent.get("file_sent")
+    assert json.loads((home / "post-body").read_bytes()) == post
+    assert request(env, "send", "--group", "Team", "--stdin", data=text)["status"] == "sent"
+    assert json.loads((home / "group-post").read_bytes()) == post
+    boundary = "**ok**" + "a" * (16384 - 6)
+    assert request(env, *args, data=boundary)["delivery"] == "confirmed"
+    assert json.loads((home / "post-body").read_bytes())["zh_cn"]["content"][0][0]["text"] == boundary
+    # A missing chat ID cannot confirm a post or justify a plain-text resend.
+    count = (home / "sends").read_bytes()
+    (home / "bad-receipt").touch()
+    failure = request(env, *args, data=text, code=1)
+    (home / "bad-receipt").unlink()
+    assert failure["code"] == "SEND_UNCONFIRMED" and failure["delivery"] == "uncertain"
+    assert (home / "posts").read_text().splitlines() == ["ou_owner bot"] * 3
+    assert (home / "sends").read_bytes() == count
+    print("Markdown passed: exact post, group, 16 KiB boundary, uncertain receipt")
 
 
 def files(env, home):
@@ -164,6 +189,32 @@ def images(env, home):
     print("Images passed: inline delivery, user and bot identity, upload and send failures, attachments")
 
 
+def codex_path(env, home):
+    # A long-running service launched by DSH has no Codex on its PATH.
+    folder = home / "codex only"
+    folder.mkdir()
+    binary = folder / "codex"
+    binary.write_text("""#!/bin/sh
+set -eu
+test "$1" = app-server
+test "$(command -v codex)" = "$0"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"not-a-real-thread"}}}'
+""")
+    binary.chmod(0o700)
+    caller = dict(env, PATH=f"{folder}:{env['PATH']}", CODEX_THREAD_ID="10000000-0000-4000-9000-000000000000")
+    assert not shutil.which("codex", path=env["PATH"])
+    assert request(caller, "agents", "init", "codex")["components"]["codex"] == "ready"
+    assert request(caller, "agents")[0]["status"] == "ready"
+    # Reaching thread/read proves app-server launched. Stop before approval.
+    for args in [("connect",), ("send", "--to", "me", "content")]:
+        assert request(caller, *args, code=1)["code"] == "SESSION_UNAVAILABLE"
+    assert request(dict(caller, PATH=env["PATH"]), "connect", code=1)["code"] == "AGENT_UNAVAILABLE"
+
+
 def feishu(env, home):
     cli = home / "lark-cli"
     shutil.copyfile(ROOT / "tests/fixtures/lark-cli.sh", cli)
@@ -179,7 +230,9 @@ def feishu(env, home):
     assert request(env, "config")["channels"] == {}
     assert request(env, "config")["idle_timeout"] == "30m"
     assert not (home / ".mazai/config.json").exists()
-    assert request(env, "init", data="yes\n", code=1)["status"] == "error"
+    assert request(env, "init") == {"status": "ready"}
+    assert not (home / ".agents").exists()
+    assert request(env, "channels", "init", "feishu", data="yes\n", code=1)["status"] == "error"
     for args in (("send", "--via", "demo", "--to", "me", "--one-way", "test"),
                  ("send", "--to", "me", "--one-way", "unbound")):
         blocked = subprocess.run([BINARY, *args], env=env, capture_output=True, timeout=5)
@@ -192,6 +245,11 @@ def feishu(env, home):
         assert status["authorization_ttl"] == "24h0m0s"
         assert status["idle_timeout"] == "30m0s"
         assert status["protocol"] == 6
+        codex_path(env, home)
+        config = home / ".mazai/config.json"
+        before = config.stat().st_mtime_ns
+        assert request(env, "channels", "init", "feishu")["status"] == "bound"
+        assert config.stat().st_mtime_ns == before
         assert request(env,"sessions","--json")==[]
         assert request(env,"disconnect","--all")["status"]=="disconnected"
         for owner in ("me", "Test", "OWNER@example.com"):
@@ -212,6 +270,7 @@ def feishu(env, home):
         assert request(env, "send", "--to", "me", "--one-way", "test")["status"] == "sent"
         assert request(env, "channels", "remove", "feishu", data="yes\n", code=1)["status"] == "error"
         assert request(env, "status")["bound_channels"] == 1
+        markdown(env, home)
         files(env, home)
         images(env, home)
         assert request(env, "send", "--group", "Team", "hello")["status"] == "sent"
@@ -272,7 +331,7 @@ def feishu(env, home):
         client(env, "send", "--to", "me", "--one-way", "blocked", code=1)
         assert proc.wait(timeout=4) != 0
 
-    with terminal(env, "init","--via","feishu") as (proc, console):
+    with terminal(env, "channels", "init", "feishu") as (proc, console):
         assert "替换原绑定" in proc.stderr.readline()
         assert "yes" in proc.stderr.readline()
         console("yes")
@@ -301,7 +360,7 @@ def feishu(env, home):
         console("yes")
         assert json.loads(proc.communicate(timeout=5)[0])["status"] == "removed"
     assert request(env, "channels")[0]["status"] == "unbound"
-    with terminal(env, "channels", "add", "feishu") as (proc, console):
+    with terminal(env, "channels", "init", "feishu") as (proc, console):
         assert "飞书账号" in proc.stderr.readline()
         console("yes")
         assert json.loads(proc.communicate(timeout=5)[0])["status"] == "bound"

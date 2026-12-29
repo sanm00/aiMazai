@@ -20,7 +20,7 @@ type identity struct {
 	OnBehalfOf                            struct{ OpenID, UserName string }
 }
 
-var ErrChanged = errors.New("飞书应用或账号已变更，已暂停交互。请确认当前登录身份后在本机运行 mazai init")
+var ErrChanged = errors.New("飞书应用或账号已变更，已暂停交互。请确认当前登录身份后在本机运行 mazai channels init feishu")
 var errIdentity = errors.New("无法确认当前飞书身份，请检查 lark-cli 登录状态及钥匙串后运行 mazai doctor")
 
 // Run unpinned to detect changes to the effective CLI profile. All IM operations
@@ -41,9 +41,9 @@ func (u identity) binding() binding {
 }
 
 func Discover(ctx context.Context) (*Client, error) {
-	bin, err := exec.LookPath("lark-cli")
+	bin, err := executable()
 	if err != nil {
-		return nil, errors.New("未发现可用的 IM 渠道，请安装 lark-cli 并登录飞书")
+		return nil, errors.New("未发现可用的 IM 渠道，请在本机运行 mazai channels init feishu")
 	}
 	c := &Client{bin: bin}
 	user, err := c.who(ctx, "user")
@@ -100,7 +100,7 @@ func (c *Client) CheckBinding(dir string) (bool, error) {
 	return true, nil
 }
 
-// Only init and channels add may replace a confirmed binding.
+// Only channels init may replace a confirmed binding.
 func (c *Client) Bind(ctx context.Context, dir string, replace bool, confirm func(string) bool) error {
 	cfg, err := settings.Read(dir, "")
 	if err != nil {

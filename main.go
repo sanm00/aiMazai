@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,11 +14,16 @@ import (
 	"mazai/internal/cli"
 )
 
-var version = "v1.0.0"
+var version = "v1.1.0"
+
+// Release builds embed the prepacked plugin. A source build embeds its sources.
+//
+//go:embed skills/mazai/SKILL.md skills/mazai/agents/openai.yaml scripts/install-dsh.sh plugins
+var assets embed.FS
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code, err := cli.Run(ctx, os.Args[1:], version)
+	code, err := cli.Run(ctx, os.Args[1:], version, assets)
 	cancel()
 	if errors.Is(err, flag.ErrHelp) {
 		return

@@ -135,7 +135,8 @@ func (c *Client) Send(parent context.Context, t bridge.Target, text, key string)
 	if problem != nil {
 		return bridge.Receipt{}, problem
 	}
-	return c.sendContent(ctx, id, "text", map[string]string{"text": text}, key)
+	kind, content := messageContent(text)
+	return c.sendContent(ctx, id, kind, content, key)
 }
 
 // Resolve and verify before uploading. Stdin keeps file contents out of

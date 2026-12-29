@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"mazai/internal/agent/codex"
 	"mazai/internal/bridge"
 )
 
@@ -18,7 +20,7 @@ const usage = `AI 马仔 · Mazai
 用法  mazai <命令> [选项]
 
 快速开始
-  init [--via 渠道]            初始化配置，在本机确认身份
+  init                       初始化马仔核心环境
   status                     查看服务及当前连接
   config                     查看脱敏配置
   doctor [--via 渠道]          预检环境和账号，不发送消息
@@ -28,14 +30,19 @@ const usage = `AI 马仔 · Mazai
   send --to 收件人 "正文"     以本人身份单向发送给同事
   send --group 群名或群ID "正文"  以本人身份单向发送群消息
   send --to 收件人 --file 路径  常见图片直接展示，其他文件作为附件
-  connect [--agent codex]    连接本机正在执行的会话，自动通知本人并接收引用回复
-  disconnect [--ref 编号|--all] 断开连接，不中止本地任务
-  sessions                   查看连接、状态和到期时间
-  agents                     查看内置远程适配器
+  connect [--agent 名称]     连接本机正在执行的会话，自动通知本人并接收引用回复
+  disconnect [--ref 编号|--all] 撤销授权并断开连接，不中止本地任务
+  sessions                   查看授权、连接状态和到期时间
+
+宿主管理
+  agents                     查看支持的宿主和初始化状态
+  agents init codex          检查 Codex 并安装共享 Skill
+  agents init dsh            检查 DSH 并安装共享 Skill 和插件
+  agents init codex dsh      同时初始化两个宿主
 
 渠道管理
-  channels                   查看绑定与监听状态
-  channels add 渠道           接入或重新绑定
+  channels                   查看支持的渠道、绑定与监听状态
+  channels init feishu       检查并安装飞书 CLI，登录、绑定并预检
   channels remove 渠道        移除本地绑定
   channels set-default 渠道   设置默认渠道
 
@@ -49,23 +56,31 @@ const usage = `AI 马仔 · Mazai
 操作示例及参数见 mazai <命令> --help。所有选项放在正文或编号前。
 `
 
-func agentName() string {
-	if session() != "default" {
-		return "codex"
+// Never choose one host by precedence when a nested shell inherited both IDs.
+func currentHost() (string, string) {
+	codex, dsh := os.Getenv("CODEX_THREAD_ID"), os.Getenv("DSH_SESSION_ID")
+	switch {
+	case codex == "" && bridge.SessionName.MatchString(dsh):
+		return "deepseek", dsh
+	case dsh == "" && bridge.SessionName.MatchString(codex):
+		return "codex", codex
 	}
-	return "unknown"
+	return "unknown", "default"
 }
 
-func session() string {
-	if id := os.Getenv("CODEX_THREAD_ID"); bridge.SessionName.MatchString(id) {
-		return id
+func canonicalAgent(name string) string {
+	name = strings.ToLower(name)
+	if name == "dsh" {
+		return "deepseek"
 	}
-	return "default"
+	return name
 }
 
 type command struct {
 	bridge.Request
 	machine bool
+	assets  fs.FS
+	hosts   map[string]bool
 	action  string
 	lines   int
 	follow  bool
@@ -74,15 +89,16 @@ type command struct {
 func (c *command) parse(args []string, input io.Reader) error {
 	c.Op = args[0]
 	args = args[1:]
-	if c.Op == "channels" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	if (c.Op == "channels" || c.Op == "agents") && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		c.action, args = args[0], args[1:]
-		if len(args) == 2 && args[1] == "--json" {
-			args = []string{"--json", args[0]}
+		if len(args) > 1 && args[len(args)-1] == "--json" {
+			args = append([]string{"--json"}, args[:len(args)-1]...)
 		}
 	}
 	f := flag.NewFlagSet(c.Op, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	f.BoolVar(&c.machine, "json", c.machine, "结构化输出")
+	host, id := currentHost()
 	switch c.Op {
 	case "init", "doctor", "config", "channels", "sessions", "agents", "stop":
 	case "logs":
@@ -91,15 +107,15 @@ func (c *command) parse(args []string, input io.Reader) error {
 		f.BoolVar(&c.follow, "follow", false, "持续查看新日志")
 		f.StringVar(&c.Agent, "agent", "", "只看指定 Agent 的日志")
 	case "connect", "disconnect", "send", "status":
-		f.StringVar(&c.Agent, "agent", agentName(), "调用方名称，例如 codex、deepseek")
+		f.StringVar(&c.Agent, "agent", host, "调用方名称，例如 codex、deepseek")
 		if c.Op != "send" {
-			f.StringVar(&c.Session, "session", "", "已有会话 ID，Codex 自动识别")
+			f.StringVar(&c.Session, "session", "", "已有会话 ID，Codex 和 DeepSeek Harness 自动识别")
 		}
 	default:
 		return errors.New("未知命令，详见 mazai --help")
 	}
 	switch c.Op {
-	case "init", "doctor", "send", "connect", "disconnect", "status":
+	case "doctor", "send", "connect", "disconnect", "status":
 		f.StringVar(&c.Via, "via", "", "指定 IM 渠道")
 	}
 	var stdin bool
@@ -113,8 +129,8 @@ func (c *command) parse(args []string, input io.Reader) error {
 		f.StringVar(&c.Department, "department", "", "部门关键词，仅用于同事消歧")
 	}
 	if c.Op == "disconnect" {
-		f.BoolVar(&c.All, "all", false, "断开全部连接")
-		f.StringVar(&c.Ref, "ref", "", "sessions 中的连接编号")
+		f.BoolVar(&c.All, "all", false, "撤销全部授权并断开连接")
+		f.StringVar(&c.Ref, "ref", "", "sessions 中的授权编号")
 	}
 	f.Usage = func() {}
 	if err := f.Parse(args); err != nil {
@@ -142,23 +158,41 @@ func (c *command) parse(args []string, input io.Reader) error {
 		c.Agent = "unknown"
 	}
 	if f.Lookup("agent") != nil && c.Op != "logs" {
-		c.Agent = strings.ToLower(c.Agent)
+		c.Agent = canonicalAgent(c.Agent)
 		if !bridge.AgentName.MatchString(c.Agent) {
 			return errors.New("Agent 名称必须以英文字母开头，最长 32 字符")
 		}
 		if c.Session == "" {
 			c.Session = "default"
-			if c.Agent == "codex" && (c.Op != "send" || c.MayConnect()) {
-				c.Session = session()
+			if c.Agent == host && (c.Op != "send" || c.MayConnect()) {
+				c.Session = id
 			}
+		}
+		if c.Op == "connect" && c.Agent == "deepseek" && (host != "deepseek" || c.Session != id) {
+			return commandError{"SESSION_REQUIRED", errors.New("请在当前 DeepSeek Harness 会话中连接，不能指定其他会话")}
 		}
 		if !bridge.SessionName.MatchString(c.Session) {
 			return bad
 		}
 	}
 	switch c.Op {
+	case "agents":
+		if c.action == "" && f.NArg() == 0 {
+			return nil
+		}
+		if c.action != "init" || f.NArg() == 0 {
+			return bad
+		}
+		c.hosts = make(map[string]bool)
+		for _, arg := range f.Args() {
+			host := canonicalAgent(arg)
+			if host != "codex" && host != "deepseek" {
+				return bad
+			}
+			c.hosts[host] = true
+		}
 	case "logs":
-		c.Agent = strings.ToLower(c.Agent)
+		c.Agent = canonicalAgent(c.Agent)
 		if c.lines < 0 || c.lines > 10000 || f.NArg() != 0 || seen["agent"] && !bridge.AgentName.MatchString(c.Agent) {
 			return bad
 		}
@@ -166,7 +200,7 @@ func (c *command) parse(args []string, input io.Reader) error {
 		if c.action == "" && f.NArg() == 0 {
 			return nil
 		}
-		if (c.action != "add" && c.action != "remove" && c.action != "set-default") || f.NArg() != 1 || f.Arg(0) == "" {
+		if (c.action != "init" && c.action != "remove" && c.action != "set-default") || f.NArg() != 1 || f.Arg(0) == "" {
 			return bad
 		}
 		c.Via = f.Arg(0)
@@ -200,14 +234,14 @@ func (c *command) parse(args []string, input io.Reader) error {
 }
 
 var examples = map[string]string{
-	"init": "init [--via feishu]", "doctor": "doctor [--via feishu]", "config": "config [--json]",
-	"status": "status [--agent 名称] [--session 会话]", "agents": "agents [--json]", "channels": "channels [add|remove|set-default 渠道] [--json]",
+	"init": "init [--json]", "doctor": "doctor [--via feishu]", "config": "config [--json]",
+	"status": "status [--agent 名称] [--session 会话]", "agents": "agents [init codex | init dsh | init codex dsh] [--json]", "channels": "channels [init feishu | remove 渠道 | set-default 渠道] [--json]",
 	"logs": "logs [-n 50] [-f] [--agent codex]", "sessions": "sessions [--json]", "stop": "stop （停止整个服务）",
 	"send":    `send --to me [--one-way] --stdin  或  mazai send --to 张三 --file review.md  或  mazai send --group 研发组 "检查完成"`,
-	"connect": "connect --agent codex [--session 会话]", "disconnect": "disconnect [--session 会话 [--agent 名称] | --ref 编号 | --all]",
+	"connect": "connect [--agent codex|deepseek] [--session 会话]", "disconnect": "disconnect [--session 会话 [--agent 名称] | --ref 编号 | --all]",
 }
 
-func Run(ctx context.Context, args []string, version string) (int, error) {
+func Run(ctx context.Context, args []string, version string, assets fs.FS) (int, error) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Print(usage)
 		return 0, nil
@@ -222,7 +256,7 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 		fmt.Println("mazai", version)
 		return 0, nil
 	}
-	cmd := command{machine: !isTerminal(os.Stdout)}
+	cmd := command{machine: !isTerminal(os.Stdout), assets: assets}
 	dir, err := homeDir()
 	if err != nil {
 		return cmd.fail(1, "HOME_UNAVAILABLE", err)
@@ -276,12 +310,17 @@ func Run(ctx context.Context, args []string, version string) (int, error) {
 func (c command) execute(ctx context.Context, dir, version string) error {
 	switch c.Op {
 	case "agents":
-		return showAgents(c.machine)
+		if c.action == "init" {
+			return c.installHosts(ctx, dir)
+		}
+		return c.showAgents(filepath.Dir(dir))
 	case "logs":
 		return c.showLogs(ctx, dir)
 	case "config":
 		return showConfig(dir, c.machine)
-	case "init", "doctor":
+	case "init":
+		return c.initCore()
+	case "doctor":
 		return c.setup(ctx, dir)
 	case "channels", "sessions":
 		if c.action != "" {
@@ -290,6 +329,9 @@ func (c command) execute(ctx context.Context, dir, version string) error {
 		return showList(ctx, dir, c.Op, c.machine)
 	}
 	r := c.Request
+	if r.Agent == "codex" && r.MayConnect() {
+		r.AgentBinDir = codex.BinDir()
+	}
 	path := filepath.Join(dir, "bridge.sock")
 	if r.Op == "connect" || r.Op == "send" && r.To == "me" && !r.OneWay {
 		if _, ok := agentAdapters[r.Agent]; !ok {
@@ -318,6 +360,9 @@ func (c command) execute(ctx context.Context, dir, version string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if r.Agent == "deepseek" && res.Code == "AGENT_UNAVAILABLE" {
+		return commandError{res.Code, errors.New("无法连接当前 DeepSeek Harness 会话，请检查桥接插件版本和 mazai agents 状态，升级后需重启宿主")}
 	}
 	return c.printResult(dir, version, res)
 }

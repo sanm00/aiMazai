@@ -47,6 +47,8 @@ func discover(ctx context.Context, name string) (account, error) {
 	return nil, commandError{"CHANNEL_UNAVAILABLE", errors.New("未支持指定的 IM 渠道")}
 }
 
+var errRunning = errors.New("已有服务在运行，请先运行 mazai stop 或在前台终端输入 quit")
+
 func lockService(dir string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(dir, "serve.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -54,7 +56,7 @@ func lockService(dir string) (*os.File, error) {
 	}
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		lock.Close()
-		return nil, errors.New("已有服务在运行，请先运行 mazai stop 或在前台终端输入 quit")
+		return nil, errRunning
 	}
 	return lock, nil
 }
@@ -84,13 +86,17 @@ func terminal() error {
 }
 
 func (c command) setup(ctx context.Context, dir string) error {
+	running := false
 	if c.Op != "doctor" {
 		// Never change an account under a running subscription.
 		lock, err := lockService(dir)
-		if err != nil {
+		if err == nil {
+			defer lock.Close()
+		} else if c.action == "init" && errors.Is(err, errRunning) {
+			running = true
+		} else {
 			return err
 		}
-		defer lock.Close()
 	}
 	cfg, err := settings.Read(dir, "")
 	if err != nil {
@@ -103,16 +109,51 @@ func (c command) setup(ctx context.Context, dir string) error {
 	if c.action == "remove" || c.action == "set-default" {
 		return c.manage(ctx, dir, cfg, name)
 	}
+	initFeishu := c.action == "init" && name == "feishu"
+	if initFeishu {
+		bound, err := feishu.HasBinding(cfg)
+		if err != nil {
+			return err
+		}
+		if !bound {
+			if running {
+				return errRunning
+			}
+			if err = terminal(); err != nil {
+				return err
+			}
+		}
+		if !running {
+			if err = feishu.EnsureCLI(ctx, dir); err != nil {
+				return err
+			}
+		}
+	}
 	ch, err := discover(ctx, name)
+	if err != nil && initFeishu && !running && cfg.Channels[name].Owner == "" && ctx.Err() == nil {
+		if err = feishu.Login(ctx); err != nil {
+			return err
+		}
+		ch, err = discover(ctx, name)
+	}
 	if err != nil {
 		return err
 	}
-	if c.Op != "doctor" {
-		if err = terminal(); err != nil {
+	if c.action == "init" {
+		bound, err := ch.CheckBinding(dir)
+		if err != nil && !errors.Is(err, feishu.ErrChanged) {
 			return err
 		}
-		if err = ch.Bind(ctx, dir, true, confirm(ctx)); err != nil {
-			return err
+		if !bound {
+			if running {
+				return errRunning
+			}
+			if err = terminal(); err != nil {
+				return err
+			}
+			if err = ch.Bind(ctx, dir, true, confirm(ctx)); err != nil {
+				return err
+			}
 		}
 	}
 	report, err := ch.Doctor(ctx, dir)
@@ -138,7 +179,7 @@ func (c command) setup(ctx context.Context, dir string) error {
 	if report.Bound {
 		fmt.Println("本机身份已绑定", name)
 	} else {
-		fmt.Println("尚未绑定，请在本机运行 mazai init")
+		fmt.Println("尚未绑定，请在本机运行 mazai channels init feishu")
 	}
 	if report.Refresh {
 		fmt.Println("用户令牌待刷新，查找收件人或向同事和群聊发送消息可能需要重新登录")

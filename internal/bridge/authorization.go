@@ -26,8 +26,26 @@ type SessionInfo struct {
 	Lifetime
 }
 
+// A hub is bound to one account and channel. A grant is scoped further by
+// agent/session and project. It never holds a receipt, queue or conversation.
+type grant struct {
+	SessionInfo
+	project, instance string
+}
+
+func (g grant) info(c *connection, now time.Time) SessionInfo {
+	info := g.SessionInfo
+	if c != nil {
+		info = c.SessionInfo
+	}
+	info.RemainingSeconds = max(0, int64(info.ExpiresAt.Sub(now)/time.Second))
+	return info
+}
+
 type connection struct {
 	SessionInfo
+	current   agent.Snapshot
+	delivery  chan struct{}
 	ctx       context.Context
 	stop      context.CancelFunc
 	inbox     chan string
@@ -37,14 +55,28 @@ type connection struct {
 	idleTimer *time.Timer
 }
 
-func (c *connection) life(now time.Time) Lifetime {
-	life := c.Lifetime
-	life.RemainingSeconds = max(0, int64(c.ExpiresAt.Sub(now)/time.Second))
-	return life
+// Under h.mu, only an observer without pending work may yield to a new turn.
+func (c *connection) canYield() bool {
+	switch c.State {
+	case "running", "unknown", "listening":
+		return len(c.inbox) == 0
+	default:
+		return false
+	}
+}
+
+// Resolve the caller's host per request, including cleanup after a lost
+// submission receipt. Never change the shared adapter or the service PATH.
+func (h *Hub) adapter(r Request) agent.Adapter {
+	a := h.Agents[r.Agent]
+	if local, ok := a.(interface{ WithBinDir(string) agent.Adapter }); ok && r.AgentBinDir != "" {
+		return local.WithBinDir(r.AgentBinDir)
+	}
+	return a
 }
 
 func (h *Hub) connect(request context.Context, r Request) *Result {
-	a := h.Agents[r.Agent]
+	a := h.adapter(r)
 	if a == nil {
 		return Error("AGENT_UNSUPPORTED")
 	}
@@ -58,7 +90,8 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 	ctx, cancel := context.WithCancel(request)
 	h.mu.Lock()
 	h.prune(time.Now())
-	if h.closed || h.prompting[key] != nil || h.connections[key] != nil {
+	existing := h.connections[key]
+	if h.closed || h.prompting[key] != nil || (existing != nil && !existing.canYield() && existing.delivery == nil) {
 		h.mu.Unlock()
 		cancel()
 		return Error("ALREADY_CONNECTED")
@@ -67,7 +100,15 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 	h.workers.Add(1)
 	h.mu.Unlock()
 	defer h.workers.Done()
-	defer func() { cancel(); h.mu.Lock(); delete(h.prompting, key); h.mu.Unlock() }()
+	defer cancel()
+	pending := true
+	defer func() {
+		if pending {
+			h.mu.Lock()
+			delete(h.prompting, key)
+			h.mu.Unlock()
+		}
+	}()
 	s, err := a.Open(ctx, r.Session)
 	if err != nil {
 		return Error("AGENT_UNAVAILABLE")
@@ -87,8 +128,74 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 	if !activeTurn(first) {
 		return Error("ACTIVE_TURN_REQUIRED")
 	}
-	if problem := h.approve(ctx, key, first.Project); problem != nil {
+
+	h.mu.Lock()
+	h.prune(time.Now())
+	// Pin the requested input before waiting. A receipt may arrive after a
+	// local steer, a disconnect, or even the start of a different task.
+	if existing != nil && existing.delivery != nil && h.connections[key] == existing {
+		if sameTurn(existing.current, first) || len(existing.inbox) != 0 {
+			h.mu.Unlock()
+			return Error("ALREADY_CONNECTED")
+		}
+		done := existing.delivery
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return Error("INTERRUPTED")
+		case <-done:
+		}
+		latest, err := s.Read(ctx)
+		if ctx.Err() != nil {
+			return Error("INTERRUPTED")
+		}
+		if err != nil || !sameTurn(first, latest) || !activeTurn(latest) {
+			return Error("SESSION_CHANGED")
+		}
+		h.mu.Lock()
+		h.prune(time.Now())
+	}
+	if ctx.Err() != nil {
+		h.mu.Unlock()
+		return Error("INTERRUPTED")
+	}
+	// A new local task may request notification before the old watcher polls.
+	// Use the watcher's input identity: a steer may keep the same turn ID.
+	if c := h.connections[key]; c != nil {
+		if c != existing || !c.canYield() || sameTurn(c.current, first) {
+			h.mu.Unlock()
+			return Error("ALREADY_CONNECTED")
+		}
+		h.remove(key, "local_takeover")
+	}
+	g, reuse := h.grants[key]
+	if reuse && (g.instance != first.Instance || g.project != first.Project || g.project == "" || g.Channel != h.channel.Name()) {
+		delete(h.grants, key)
+		reuse = false
+	}
+	h.mu.Unlock()
+	if ctx.Err() != nil {
+		return Error("INTERRUPTED")
+	}
+	if reuse {
+		if !h.verify(ctx) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			// A cancelled identity lookup is not an account change. Only
+			// genuine identity failures should stop the shared service.
+			if ctx.Err() != nil {
+				return Error("INTERRUPTED")
+			}
+			delete(h.grants, key)
+			return Error("IDENTITY_UNVERIFIED")
+		}
+	} else if problem := h.approve(ctx, key, first.Project); problem != nil {
 		return problem
+	}
+	if h.EnsureListening != nil {
+		if problem := h.EnsureListening(ctx); problem != nil {
+			return problem
+		}
 	}
 	now, err := s.Read(ctx)
 	if err != nil || !sameTurn(first, now) || !activeTurn(now) {
@@ -99,17 +206,29 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 	if ctx.Err() != nil || h.closed {
 		return Error("INTERRUPTED")
 	}
-	start := time.Now().Round(0)
-	end := start.Add(h.AuthorizationTTL)
-	live, stop := context.WithDeadline(context.Background(), end)
+	if reuse {
+		if h.grants[key].Ref != g.Ref || !time.Now().Before(g.ExpiresAt) {
+			return Error("SESSION_CHANGED")
+		}
+	} else {
+		start := time.Now().Round(0)
+		g = grant{project: first.Project, instance: first.Instance, SessionInfo: SessionInfo{
+			Agent: r.Agent, Ref: randomID()[:12], Channel: h.channel.Name(), State: "authorized",
+			Lifetime: Lifetime{AuthorizedAt: start, ExpiresAt: start.Add(h.AuthorizationTTL)},
+		}}
+		h.grants[key] = g
+	}
+	live, stop := context.WithDeadline(context.Background(), g.ExpiresAt)
 	c := &connection{
-		SessionInfo: SessionInfo{
-			Agent: r.Agent, Ref: randomID()[:12], Channel: h.channel.Name(), State: "running",
-			Lifetime: Lifetime{AuthorizedAt: start, ExpiresAt: end},
-		},
+		SessionInfo: g.SessionInfo, current: first,
 		ctx: live, stop: stop, inbox: make(chan string, inboxLimit), seen: make(map[string]bool),
 	}
+	c.State = "running"
 	h.connections[key] = c
+	// The live connection now owns cancellation. A later request may wait
+	// on its delivery without losing its own cancellation registration.
+	delete(h.prompting, key)
+	pending = false
 	res := &Result{Status: "connected"}
 	if r.Op == "send" {
 		// Reserve the connection before sending so even replies racing the
@@ -139,8 +258,12 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 	}
 	owned = false
 	h.workers.Add(1)
-	go h.watch(r, c, s, first)
-	life := c.life(time.Now())
+	go h.watch(r, c, s)
+	life := g.info(c, time.Now()).Lifetime
+	res.Reused = reuse
+	if reuse && h.Log != nil {
+		h.Log("authorization", "reused", g.Ref, g.Agent, nil)
+	}
 	res.Agent, res.Ref, res.Lifetime = r.Agent, c.Ref, &life
 	return res
 }
@@ -150,15 +273,13 @@ func activeTurn(s agent.Snapshot) bool {
 }
 
 func sameTurn(a, b agent.Snapshot) bool {
-	return a.Turn == b.Turn && a.Project == b.Project && slices.Equal(a.Inputs, b.Inputs)
+	return a.Instance == b.Instance && a.Turn == b.Turn && a.Project == b.Project && slices.Equal(a.Inputs, b.Inputs)
 }
 
 func (h *Hub) sessions(now time.Time) []SessionInfo {
-	rows := make([]SessionInfo, 0, len(h.connections))
-	for _, c := range h.connections {
-		row := c.SessionInfo
-		row.Lifetime = c.life(now)
-		rows = append(rows, row)
+	rows := make([]SessionInfo, 0, len(h.grants))
+	for key, g := range h.grants {
+		rows = append(rows, g.info(h.connections[key], now))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Ref < rows[j].Ref })
 	return rows
@@ -191,6 +312,12 @@ func (c *connection) stopIdle() {
 }
 
 func (h *Hub) remove(key, reason string) {
+	if reason != "idle_timeout" && reason != "local_takeover" {
+		delete(h.grants, key)
+		if cancel := h.prompting[key]; cancel != nil {
+			cancel()
+		}
+	}
 	if c := h.connections[key]; c != nil {
 		delete(h.connections, key)
 		c.stopIdle()
@@ -209,7 +336,7 @@ func (h *Hub) sessionKey(r Request) (string, *Result) {
 	var key string
 	for name := range h.Agents {
 		candidate := name + "/" + r.Session
-		if h.connections[candidate] == nil && h.prompting[candidate] == nil {
+		if _, ok := h.grants[candidate]; !ok && h.prompting[candidate] == nil {
 			continue
 		}
 		if key != "" {
@@ -223,15 +350,15 @@ func (h *Hub) sessionKey(r Request) (string, *Result) {
 func (h *Hub) disconnect(r Request) *Result {
 	switch {
 	case r.All:
-		for key := range h.connections {
+		for key := range h.grants {
 			h.remove(key, "disconnected")
 		}
 		for _, cancel := range h.prompting {
 			cancel()
 		}
 	case r.Ref != "":
-		for key, c := range h.connections {
-			if c.Ref == r.Ref {
+		for key, g := range h.grants {
+			if g.Ref == r.Ref {
 				h.remove(key, "disconnected")
 				return &Result{Status: "disconnected"}
 			}
@@ -245,21 +372,18 @@ func (h *Hub) disconnect(r Request) *Result {
 		if problem != nil {
 			return problem
 		}
-		if h.connections[key] == nil && h.prompting[key] == nil {
+		if _, ok := h.grants[key]; !ok && h.prompting[key] == nil {
 			return Error("UNKNOWN_SESSION")
-		}
-		if cancel := h.prompting[key]; cancel != nil {
-			cancel()
 		}
 		h.remove(key, "disconnected")
 	}
 	return &Result{Status: "disconnected"}
 }
 func (h *Hub) prune(now time.Time) {
-	for key, c := range h.connections {
-		if !now.Before(c.ExpiresAt) {
+	for key, g := range h.grants {
+		if !now.Before(g.ExpiresAt) {
 			h.remove(key, "expired")
-		} else if c.IdleExpiresAt != nil && !now.Before(*c.IdleExpiresAt) {
+		} else if c := h.connections[key]; c != nil && c.IdleExpiresAt != nil && !now.Before(*c.IdleExpiresAt) {
 			h.remove(key, "idle_timeout")
 		}
 	}

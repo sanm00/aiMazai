@@ -19,6 +19,7 @@ func parse(args []string, input io.Reader) (bridge.Request, error) {
 }
 
 func TestCommands(t *testing.T) {
+	t.Setenv("DSH_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", "existing")
 	r, err := parse([]string{"connect", "--json"}, nil)
 	if err != nil || r.Session != "existing" || r.Agent != "codex" {
@@ -48,6 +49,7 @@ func TestTTLConfig(t *testing.T) {
 }
 
 func TestReplyableSelfSend(t *testing.T) {
+	t.Setenv("DSH_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", "active")
 	const original = "  完整原文\n\n正文\r\n"
 	r, err := parse([]string{"send", "--to", "me", "--stdin"}, strings.NewReader(original))
@@ -62,5 +64,30 @@ func TestReplyableSelfSend(t *testing.T) {
 		if _, err := parse(args, nil); err == nil {
 			t.Fatal(args)
 		}
+	}
+}
+
+func TestDSHHostSelection(t *testing.T) {
+	t.Setenv("CODEX_THREAD_ID", "")
+	t.Setenv("DSH_SESSION_ID", "local.session-1")
+	for _, args := range [][]string{{"connect"}, {"connect", "--agent", "deepseek"}, {"connect", "--agent", "dsh"}, {"status"}, {"disconnect"}, {"send", "--to", "me", "body"}} {
+		r, err := parse(args, nil)
+		if err != nil || r.Agent != "deepseek" || r.Session != "local.session-1" {
+			t.Fatal(args, r, err)
+		}
+	}
+	if _, err := parse([]string{"connect", "--session", "another"}, nil); err == nil {
+		t.Fatal("accepted another session")
+	}
+	r, err := parse([]string{"send", "--to", "me", "--one-way", "body"}, nil)
+	if err != nil || r.Session != "default" {
+		t.Fatal(r, err)
+	}
+	t.Setenv("CODEX_THREAD_ID", "inherited")
+	if _, err := parse([]string{"connect", "--agent", "deepseek"}, nil); err == nil {
+		t.Fatal("ambiguous host")
+	}
+	if host, _ := currentHost(); host != "unknown" {
+		t.Fatal(host)
 	}
 }

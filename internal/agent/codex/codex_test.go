@@ -135,3 +135,57 @@ func TestWithdrawAfterLostReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestMidTurnConfirmation(t *testing.T) {
+	const start = `{"type":"userMessage","clientId":"local","content":[{"type":"text","text":"work"}]}`
+	const question = `{"type":"agentMessage","id":"call_1","phase":"final_answer","delivery":"async","questions":[{"title":"Proceed?"}],"text":"Proceed?"}`
+	const update = `{"type":"agentMessage","phase":"final_answer","delivery":"async","text":"working"}`
+	const answer = `<send_user_message_question_reply>
+[{"questionItemId":"[\"request_user_input_async\",\"call_1\",0]","question":"Proceed?","answer":"yes"}]
+</send_user_message_question_reply>
+`
+	user := func(text string) string {
+		raw, _ := json.Marshal(text)
+		return `{"type":"userMessage","clientId":"extra","content":[{"type":"text","text":` + string(raw) + `}]}`
+	}
+	read := func(t *testing.T, status string, items ...string) agent.Snapshot {
+		t.Helper()
+		s, _ := fake(`{"id":1,"result":{"thread":{"id":"existing"}}}`,
+			`{"id":2,"result":{"data":[{"id":"turn","status":"`+status+`","items":[`+start+`,`+strings.Join(items, ",")+`]}]}}`,
+			`{"id":3,"result":{"data":[]}}`)
+		snap, err := s.Read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	for _, tc := range []struct {
+		status, want string
+		items        []string
+	}{
+		{"inProgress", "", []string{question}},
+		{"interrupted", "", []string{question, user(answer), update}},
+		{"completed", "", []string{question, user(answer), update}},
+		{"completed", "", []string{strings.Replace(update, `"final_answer"`, "null", 1)}},
+		{"completed", "done", []string{question, user(answer), `{"type":"agentMessage","phase":"final_answer","text":"done"}`}},
+		{"completed", "done", []string{question, user(answer), `{"type":"agentMessage","phase":null,"text":"done"}`}},
+	} {
+		snap := read(t, tc.status, tc.items...)
+		if snap.Final != tc.want || len(snap.Inputs) != 1 || snap.Inputs[0] != (agent.Input{ClientID: "local", Text: "work"}) {
+			t.Errorf("%s: got %+v, want final %q with original input", tc.status, snap, tc.want)
+		}
+	}
+	for _, items := range [][]string{
+		{question, user("yes")},
+		{update, user(answer)},
+		{question, user(answer), user(answer)},
+		{question, user(strings.Replace(answer, "call_1", "other", 1))},
+		{question, user(strings.Replace(answer, "Proceed?", "Other?", 1))},
+		{question, user(answer + "another task")},
+		{question, user(answer), user("another task")},
+	} {
+		if snap := read(t, "interrupted", items...); len(snap.Inputs) != 2 {
+			t.Errorf("local takeover lost: %+v", snap)
+		}
+	}
+}

@@ -1,0 +1,23 @@
+{
+  "name": "mazai",
+  "description": "Send completed DeepSeek Harness tasks to Feishu with Mazai and continue the same session by replying to the latest notification.",
+  "version": "1.1.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sanm00/aiMazai.git",
+    "directory": "plugins/dsh"
+  },
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": ["index.js", "session.js", "cordis.patch.yml", "locale/*.json", "docs/*.md"],
+  "engines": { "dsh": ">=0.3.0-rc.5 <0.4.0" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
