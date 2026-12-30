@@ -37,6 +37,10 @@ func call(parent context.Context, path string, r bridge.Request) (bridge.Result,
 	if r.File != nil {
 		url += "file"
 		body = r.File.Data
+	} else if len(r.Mentions) > 0 {
+		// Older services ignore unknown JSON fields. Never let them send
+		// the body without its mentions.
+		url += "mention"
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {

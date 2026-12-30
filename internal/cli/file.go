@@ -53,12 +53,19 @@ func (c *command) readFile(path string) error {
 }
 
 func (c *command) readText(in io.Reader) error {
-	data, err := io.ReadAll(io.LimitReader(in, bridge.FileLimit+1))
+	limit := int64(bridge.FileLimit)
+	if len(c.Mentions) > 0 {
+		limit = bridge.TextLimit
+	}
+	data, err := io.ReadAll(io.LimitReader(in, limit+1))
 	if err != nil {
 		return errors.New("读取正文失败")
 	}
 	if len(data) > bridge.FileLimit {
 		return tooLarge
+	}
+	if len(c.Mentions) > 0 && len(data) > bridge.TextLimit {
+		return commandError{"INVALID_MENTION", errors.New(messages["INVALID_MENTION"])}
 	}
 	if len(bytes.TrimSpace(data)) == 0 || !utf8.Valid(data) {
 		return errors.New("正文须为非空 UTF-8 文本，发送二进制文件请用 --file")
@@ -75,12 +82,18 @@ func readRequest(w http.ResponseWriter, r *http.Request, req *bridge.Request) bo
 		return false
 	}
 	switch r.URL.Path {
-	case apiPath:
-		return json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(req) == nil && req.File == nil
+	case apiPath, apiPath + "mention":
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(req) != nil || req.File != nil {
+			return false
+		}
+		if r.URL.Path == apiPath {
+			return len(req.Mentions) == 0
+		}
+		return req.Op == "send" && len(req.Mentions) > 0
 	case apiPath + "file":
 		meta, err := base64.RawStdEncoding.DecodeString(r.Header.Get(fileHeader))
 		if err != nil || len(meta) > 128<<10 || json.Unmarshal(meta, req) != nil ||
-			req.Op != "send" || req.Text != "" || req.File == nil ||
+			req.Op != "send" || req.Text != "" || req.File == nil || len(req.Mentions) > 0 ||
 			r.ContentLength <= 0 || r.ContentLength > bridge.FileLimit {
 			return false
 		}

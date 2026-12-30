@@ -14,7 +14,7 @@ import (
 	"mazai/internal/cli"
 )
 
-var version = "v1.1.0"
+var version = "v1.2.0"
 
 // Release builds embed the prepacked plugin. A source build embeds its sources.
 //

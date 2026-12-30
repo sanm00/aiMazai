@@ -34,7 +34,7 @@ type adapter struct {
 }
 
 var adapters = []adapter{
-	{name: "feishu", capabilities: []string{"send", "reply", "search", "file", "group"}, maxFileBytes: feishu.MaxFileBytes, bound: feishu.HasBinding,
+	{name: "feishu", capabilities: []string{"send", "reply", "search", "file", "group", "mention"}, maxFileBytes: feishu.MaxFileBytes, bound: feishu.HasBinding,
 		open: func(ctx context.Context) (account, error) { return feishu.Discover(ctx) }},
 }
 

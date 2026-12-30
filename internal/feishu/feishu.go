@@ -82,41 +82,45 @@ const MaxFileBytes = 30_000_000
 
 func (*Client) MaxFileBytes() int { return MaxFileBytes }
 
-func (c *Client) recipient(ctx context.Context, t bridge.Target) (string, *bridge.Result) {
+func (c *Client) recipient(ctx context.Context, t bridge.Target) (string, []string, *bridge.Result) {
 	if c.Verify(ctx) != nil {
 		if ctx.Err() != nil {
-			return "", bridge.Error("INTERRUPTED")
+			return "", nil, bridge.Error("INTERRUPTED")
 		}
-		return "", bridge.Error("IDENTITY_UNVERIFIED")
+		return "", nil, bridge.Error("IDENTITY_UNVERIFIED")
 	}
 	id := c.bound.Owner
 	if t.Group == "" && t.Name == "me" {
-		return id, nil
+		return id, nil, nil
 	}
 	var problem *bridge.Result
+	var mentions []string
 	if t.Group != "" {
 		id, problem = c.group(ctx, t.Group)
+		if problem == nil && len(t.Mentions) > 0 {
+			mentions, problem = c.mentions(ctx, id, t.Mentions)
+		}
 	} else {
 		var d directory
 		if detail := c.run(ctx, "search", &d, nil, "contact", "+search-user", "--as", "user", "--query", t.Name, "--exclude-external-users", "--format", "json"); detail.Reason != "" {
-			return "", failure("SEARCH_FAILED", detail)
+			return "", nil, failure("SEARCH_FAILED", detail)
 		}
 		id, problem = d.resolve(t)
 	}
 	if problem != nil {
-		return "", problem
+		return "", nil, problem
 	}
 	if c.Verify(ctx) != nil {
 		if ctx.Err() != nil {
-			return "", bridge.Error("INTERRUPTED")
+			return "", nil, bridge.Error("INTERRUPTED")
 		}
-		return "", bridge.Error("IDENTITY_UNVERIFIED")
+		return "", nil, bridge.Error("IDENTITY_UNVERIFIED")
 	}
 	if t.Group == "" && id == c.bound.Owner && !t.OneWay {
 		// The hub must authorize the original session before sending to self.
-		return "", bridge.Error("SELF_RECIPIENT")
+		return "", nil, bridge.Error("SELF_RECIPIENT")
 	}
-	return id, nil
+	return id, mentions, nil
 }
 
 // Use the resolved open ID so the owner's name and email behave like "me".
@@ -131,11 +135,19 @@ func (c *Client) senderFor(id string) string {
 func (c *Client) Send(parent context.Context, t bridge.Target, text, key string) (bridge.Receipt, *bridge.Result) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	id, problem := c.recipient(ctx, t)
+	if len(t.Mentions) > 0 {
+		if t.Group == "" {
+			return bridge.Receipt{}, bridge.Error("INVALID_MENTION")
+		}
+		if inlineMention.MatchString(text) {
+			return bridge.Receipt{}, bridge.Error("INLINE_MENTION")
+		}
+	}
+	id, mentions, problem := c.recipient(ctx, t)
 	if problem != nil {
 		return bridge.Receipt{}, problem
 	}
-	kind, content := messageContent(text)
+	kind, content := messageContent(text, mentions...)
 	return c.sendContent(ctx, id, kind, content, key)
 }
 
@@ -147,7 +159,10 @@ func (c *Client) SendFile(parent context.Context, t bridge.Target, file bridge.F
 	if !file.Valid() || len(file.Data) > MaxFileBytes {
 		return bridge.Receipt{}, bridge.Error("INVALID_FILE")
 	}
-	id, problem := c.recipient(ctx, t)
+	if len(t.Mentions) > 0 {
+		return bridge.Receipt{}, bridge.Error("INVALID_MENTION")
+	}
+	id, _, problem := c.recipient(ctx, t)
 	if problem != nil {
 		return bridge.Receipt{}, problem
 	}

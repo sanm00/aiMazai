@@ -3,7 +3,25 @@ package bridge
 import (
 	"context"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// A mention must travel with the group message, never as a separate send
+// or as an attachment after automatic conversion of a long body.
+func (r Request) ValidMentions() bool {
+	if r.Op != "send" || strings.TrimSpace(r.Group) == "" || r.To != "" || r.Department != "" ||
+		r.OneWay || r.File != nil || len(r.Text) > TextLimit {
+		return false
+	}
+	for _, name := range r.Mentions {
+		if name == "" || len(name) > 256 || !utf8.ValidString(name) || strings.TrimSpace(name) != name ||
+			strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.EqualFold(name, "all") || name == "所有人" {
+			return false
+		}
+	}
+	return true
+}
 
 func (h *Hub) send(ctx context.Context, r Request) (receipt Receipt, result *Result) {
 	if r.File == nil && len(r.Text) > TextLimit {
@@ -50,7 +68,7 @@ func (h *Hub) send(ctx context.Context, r Request) (receipt Receipt, result *Res
 		if ch, ok := h.channel.(GroupChannel); !ok || !ch.SupportsGroups() {
 			return receipt, Error("GROUP_UNSUPPORTED")
 		}
-		target = Target{Group: r.Group}
+		target = Target{Group: r.Group, Mentions: r.Mentions}
 	} else {
 		if strings.TrimSpace(r.To) == "" || len(r.To) > 200 || len(r.Department) > 300 || (r.Department != "" && r.To == "me") {
 			return receipt, Error("INVALID_RECIPIENT")

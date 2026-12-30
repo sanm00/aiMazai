@@ -83,7 +83,7 @@ func (a Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.1.0"}, "capabilities": params{"experimentalApi": true}}, nil)
+	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.2.0"}, "capabilities": params{"experimentalApi": true}}, nil)
 	if err == nil {
 		err = json.NewEncoder(s.input).Encode(params{"method": "initialized"})
 	}

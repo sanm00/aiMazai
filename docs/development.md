@@ -35,7 +35,7 @@ Codex 的中途提问和进度消息也可能带有 `phase=final_answer`。适�
 ```sh
 make fmt
 make check
-make dist VERSION=v1.1.0
+make dist VERSION=v1.2.0
 ```
 
 发行版 CLI 内嵌共享 Skill、安装脚本和随包提供的同一份 .tgz。可运行 `python3 tests/unified-install.py 解压目录`，隔离验证双击入口、单独复制 CLI、重复初始化和宿主选择。

@@ -15,6 +15,7 @@ import (
 
 type Target struct {
 	Name, Department, Group string
+	Mentions                []string
 	OneWay                  bool
 }
 type Candidate struct {
@@ -51,8 +52,9 @@ type Diagnosis struct {
 }
 
 type Request struct {
-	AgentBinDir                                               string `json:"agent_bin_dir,omitempty"`
-	File                                                      *File  `json:"file,omitempty"`
+	Mentions                                                  []string `json:"mentions,omitempty"`
+	AgentBinDir                                               string   `json:"agent_bin_dir,omitempty"`
+	File                                                      *File    `json:"file,omitempty"`
 	Ref, Op, Via, Agent, Session, To, Department, Group, Text string
 	All, OneWay                                               bool
 }
@@ -165,6 +167,9 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	}
 	if !AgentName.MatchString(r.Agent) {
 		return Error("INVALID_AGENT")
+	}
+	if len(r.Mentions) > 0 && !r.ValidMentions() {
+		return Error("INVALID_MENTION")
 	}
 	if r.Op == "send" {
 		if r.All || r.Ref != "" || r.Group != "" && r.To != "" {

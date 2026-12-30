@@ -16,16 +16,29 @@ var markdownMarkers = []*regexp.Regexp{
 	regexp.MustCompile(`(^|[^\\\w])(?:__[^_\s][^_\r\n]*__|_[^_\s](?:[^_\r\n]*[^_\s])?_)(?:$|[^\w])`),
 }
 
-func messageContent(text string) (string, any) {
+func messageContent(text string, mentions ...string) (string, any) {
+	tag := "text"
 	for _, marker := range markdownMarkers {
 		if marker.MatchString(text) {
-			// A single md element must occupy its own paragraph.
-			return "post", map[string]any{
-				"zh_cn": map[string]any{
-					"content": [][]map[string]string{{{"tag": "md", "text": text}}},
-				},
-			}
+			tag = "md"
+			break
 		}
 	}
-	return "text", map[string]string{"text": text}
+	if tag == "text" && len(mentions) == 0 {
+		return "text", map[string]string{"text": text}
+	}
+	var paragraphs [][]map[string]string
+	if len(mentions) > 0 {
+		var line []map[string]string
+		for i, id := range mentions {
+			if i > 0 {
+				line = append(line, map[string]string{"tag": "text", "text": " "})
+			}
+			line = append(line, map[string]string{"tag": "at", "user_id": id})
+		}
+		paragraphs = append(paragraphs, line)
+	}
+	// An md element must occupy its own paragraph. Preserve the body verbatim.
+	paragraphs = append(paragraphs, []map[string]string{{"tag": tag, "text": text}})
+	return "post", map[string]any{"zh_cn": map[string]any{"content": paragraphs}}
 }

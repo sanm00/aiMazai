@@ -91,3 +91,24 @@ func TestDSHHostSelection(t *testing.T) {
 		t.Fatal(host)
 	}
 }
+
+func TestGroupMentions(t *testing.T) {
+	args := []string{"send", "--group", "Team", "--at", " 张三 ", "--at", "Li Si", "--stdin"}
+	r, err := parse(args, strings.NewReader(strings.Repeat("x", bridge.TextLimit)))
+	if err != nil || r.MayConnect() || strings.Join(r.Mentions, ",") != "张三,Li Si" || r.File != nil {
+		t.Fatal(r.Mentions, err)
+	}
+	for _, args := range [][]string{
+		args,
+		{"send", "--to", "me", "--at", "张三", "hi"},
+		{"send", "--group", "Team", "--at", " ", "hi"},
+		{"send", "--group", "Team", "--at", "all", "hi"},
+		{"send", "--group", "Team", "--at", "所有人", "hi"},
+		{"send", "--group", "Team", "--at", "张三", "--file", "x"},
+	} {
+		_, err := parse(args, strings.NewReader(strings.Repeat("x", bridge.TextLimit+1)))
+		if e, ok := err.(commandError); !ok || e.code != "INVALID_MENTION" {
+			t.Fatal(args, err)
+		}
+	}
+}

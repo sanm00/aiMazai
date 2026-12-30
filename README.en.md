@@ -12,7 +12,7 @@
 
 Ask Codex or DeepSeek Harness (DSH) to review a PR on your Mac. Read the final answer on Feishu and quote the latest bot message to continue in that same thread. Other agents can send one-way messages and files.
 
-**v1.1.0** · [Releases](https://github.com/sanm00/aiMazai/releases) · [Usage](docs/usage.md) · [Development](docs/development.md)
+**v1.2.0** · [Releases](https://github.com/sanm00/aiMazai/releases) · [Usage](docs/usage.md) · [Development](docs/development.md)
 
 ## Installation
 
@@ -28,6 +28,7 @@ Source builds require Go 1.23+ and npm for packaging the DSH plugin. Run `go ins
 
 - In an active Codex or DSH turn, use `mazai send --to me --stdin < review.md` for an existing answer. Local approval enables quoted replies before sending the original. The local delivery confirmation stays local. Without an eligible session or approval, delivery stops. Use `--one-way` only when explicitly requested.
 - Ask any agent to share a report with a colleague via `mazai send --agent NAME --to NAME --stdin`. Use `--group` for internal groups and `--file` for images or attachments. Feishu renders common Markdown formatting in rich-text posts. Plain messages stay in text format. Bodies over 16 KiB are sent as a `message.md` attachment.
+- Mention group members with `mazai send --group "Team" --at "Alex" --at "Sam" "Build complete"`. Use exact member names or Feishu `open_id` values. Mentions require group member read access and a text or Markdown body up to 16 KiB. If any member is missing or ambiguous, the message stays unsent.
 - For two-way messaging, ask the agent to run `mazai connect --json` during the task. Approve the current thread on your Mac. Mazai forwards the final answer and accepts quoted replies from the bound owner only. Commands and model calls retain the thread's permissions.
 - Approval lasts 24 hours by default for the same session and working directory. Local input stops forwarding. A new explicit request can reuse approval without extending it. Use `mazai disconnect` to revoke it. Restarting the service clears all approvals.
 - Mazai disconnects after 30 minutes without a valid reply following each confirmed notification. Set `idle_timeout` in `~/.mazai/config.json` and restart the service to change this. Queued and running tasks do not count toward idle time. The original authorization deadline still applies.

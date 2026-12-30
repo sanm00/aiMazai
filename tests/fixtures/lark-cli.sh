@@ -34,6 +34,12 @@ contact)
  echo '{"ok":true,"data":{"users":[{"open_id":"ou_sam1","localized_name":"Sam","department":"test"},{"open_id":"ou_sam2","localized_name":"Sam","department":"sales","enterprise_email":"sam@example.com"},{"open_id":"ou_owner","localized_name":"Test","enterprise_email":"owner@example.com"}]}}';;
 im)
  case "$2" in
+  +chat-members-list)
+   test "$*" = 'im +chat-members-list --as user --chat-id oc_team --member-types user --member-id-type open_id --page-all --page-limit 0 --format json'
+   echo queried >> "$HOME/member-lookups"
+   if [ -e "$HOME/fail-members" ]; then exit 1; fi
+   echo '{"ok":true,"data":{"chat_id":"oc_team","users":[{"name":"Sam","member_id":"ou_sam1"},{"name":"张三","member_id":"ou_zhang"},{"name":"Sam","member_id":"ou_sam2"},{"name":"Li Si","member_id":"ou_lisi"}],"user_total":4,"has_more":false}}'
+   exit 0;;
   +chat-search)
    test "$3 $4 $5 $6" = '--as user --query Team'
    test "$7 $8 $9" = '--disable-search-by-user --search-types private,public_joined'
@@ -77,6 +83,7 @@ im)
   test "$2 $3 $4 $6" = '+messages-send --as user oc_team'
   test "$9 ${10}" = '--content -'
   if [ "$8" = file ] || [ "$8" = image ]; then test "$(cat "$HOME/upload-role")" = user; fi
+  echo "$8" >> "$HOME/group-sends"
   cat > "$HOME/group-$8"
   echo '{"ok":true,"data":{"chat_id":"oc_team","message_id":"om_group"}}'
   exit 0

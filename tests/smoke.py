@@ -99,6 +99,37 @@ def markdown(env, home):
     print("Markdown passed: exact post, group, 16 KiB boundary, uncertain receipt")
 
 
+def mentions(env, home):
+    args = ("send", "--group", "Team", "--at", "张三")
+    sends = home / "group-sends"
+    lookups = home / "member-lookups"
+    before = sends.read_text()
+    assert not lookups.exists()
+    text = "**评审完成**\r\n\n- 请确认 @备注\n"
+    result = request(env, *args, "--at", "Li Si", "--at", "ou_zhang", "--stdin", data=text)
+    assert result["delivery"] == "confirmed"
+    assert json.loads((home / "group-post").read_bytes()) == {"zh_cn": {"content": [
+        [{"tag": "at", "user_id": "ou_zhang"}, {"tag": "text", "text": " "},
+         {"tag": "at", "user_id": "ou_lisi"}],
+        [{"tag": "md", "text": text}],
+    ]}}
+    assert lookups.read_text() == "queried\n"
+    assert request(env, "send", "--group", "oc_team", "--at", "ou_sam2", "hello")["status"] == "sent"
+    assert json.loads((home / "group-post").read_bytes()) == {"zh_cn": {"content": [
+        [{"tag": "at", "user_id": "ou_sam2"}], [{"tag": "text", "text": "hello"}],
+    ]}}
+    for target, code in (("Sam", "AMBIGUOUS_MEMBER"), ("Li", "MEMBER_NOT_FOUND"),
+                         ("ou_absent", "MEMBER_NOT_FOUND")):
+        failed = request(env, *args, "--at", target, "do not send", code=1)
+        assert failed["code"] == code and failed["delivery"] == "failed"
+    assert request(env, *args, '<at user_id="all"></at>', code=1)["code"] == "INLINE_MENTION"
+    (home / "fail-members").touch()
+    assert request(env, *args, "do not send", code=1)["code"] == "MEMBER_LOOKUP_FAILED"
+    (home / "fail-members").unlink()
+    assert sends.read_text() == before + "post\npost\n"
+    print("Group mentions passed: native post, plain text, Markdown, deduplication, no partial sends")
+
+
 def files(env, home):
     report = home / "private-报告 v1.pdf"
     report.write_bytes(b"%PDF-1.7\x00\xff\r\n")
@@ -220,7 +251,7 @@ def feishu(env, home):
     shutil.copyfile(ROOT / "tests/fixtures/lark-cli.sh", cli)
     cli.chmod(0o700)
     assert shutil.which("lark-cli", path=env["PATH"]) == str(cli)
-    assert request(env,"channels","--json") == [dict(channel="feishu",default=True,binding="unbound",status="unbound",capabilities=["send","reply","search","file","group"],max_file_bytes=30000000)]
+    assert request(env,"channels","--json") == [dict(channel="feishu",default=True,binding="unbound",status="unbound",capabilities=["send","reply","search","file","group","mention"],max_file_bytes=30000000)]
     assert request(env,"sessions","--json") == []
     assert "暂无有效授权" in client(env,"sessions","--json=false")
     assert request(env, "doctor", "--via", "feishu")["checks"] == dict(search=True, send=True, send_user=True, reply=True, group=True)
@@ -275,6 +306,7 @@ def feishu(env, home):
         images(env, home)
         assert request(env, "send", "--group", "Team", "hello")["status"] == "sent"
         assert json.loads((home / "group-text").read_text()) == {"text": "hello"}
+        mentions(env, home)
         report = home / "team.md"
         report.write_text("original report")
         assert request(env, "send", "--group", "oc_team", "--file", str(report))["file_sent"]

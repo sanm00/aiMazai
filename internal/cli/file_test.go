@@ -47,3 +47,21 @@ func TestServiceOnlyAcceptsCurrentRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestMentionRouteRequiresExplicitMentions(t *testing.T) {
+	for _, tc := range []struct {
+		path, body string
+		ok         bool
+	}{
+		{apiPath, `{"Op":"send","mentions":["张三"]}`, false},
+		{apiPath + "mention", `{"Op":"send","mentions":["张三"]}`, true},
+		{apiPath + "mention", `{"Op":"send"}`, false},
+		{apiPath + "mention", `{"Op":"stop","mentions":["张三"]}`, false},
+	} {
+		r := httptest.NewRequest("POST", tc.path, bytes.NewBufferString(tc.body))
+		var req bridge.Request
+		if ok := readRequest(httptest.NewRecorder(), r, &req); ok != tc.ok {
+			t.Fatalf("%+v accepted=%v", tc, ok)
+		}
+	}
+}

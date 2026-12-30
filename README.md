@@ -12,7 +12,7 @@
 
 在 Mac 上让 Codex 或 DeepSeek Harness（DSH）审查 PR，出门后在飞书看结果。引用机器人的最新消息回复「修复第一条」，Agent 就在原会话里继续处理。你也可以让任何能运行 CLI 的 Agent 单独把结果发给同事或内部群。
 
-**v1.1.0** · [使用手册](docs/usage.md) · [开发和测试](docs/development.md) · [安全边界](SECURITY.md) · [已发布版本](https://github.com/sanm00/aiMazai/releases)
+**v1.2.0** · [使用手册](docs/usage.md) · [开发和测试](docs/development.md) · [安全边界](SECURITY.md) · [已发布版本](https://github.com/sanm00/aiMazai/releases)
 
 ## 按需安装（macOS）
 
@@ -64,9 +64,10 @@ mazai agents init codex  # 也可选择 dsh 或 codex dsh
 | 给我发一条测试消息，不用回复 | `send --to me --one-way` 单向发送 |
 | 把评审原文发给张三 | 马仔查人，重名时要求确认，长文自动转 Markdown 附件 |
 | 把构建报告发到研发群 | `send --group` 单向发送 |
+| 告诉研发群构建完成了，@ 张三和李四 | `send --group 研发群 --at 张三 --at 李四` 在一条群消息中提醒两人 |
 | 审查这个 PR，完成后用马仔告诉我 | Agent 在任务开始时运行 `connect`，首次在 Mac 确认，服务自动通知并处理本人引用回复 |
 
-飞书自动渲染常见 Markdown 格式。普通消息保持纯文本，正文超过 16 KiB 时以 `message.md` 附件发送。
+飞书自动渲染常见 Markdown 格式。普通消息保持纯文本，正文超过 16 KiB 时以 `message.md` 附件发送。群聊 `--at` 仅支持 16 KiB 以内的文本和 Markdown，按群内姓名或 `open_id` 核实成员。
 
 给本人发送已有内容时，马仔只发送指定内容一次，当前轮的发送确认留在本机。引用最新消息继续对话，后续回答自动发送。原会话不可用或未获授权时不会降级单向发送。
 

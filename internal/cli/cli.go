@@ -28,7 +28,7 @@ const usage = `AI 马仔 · Mazai
 消息交互
   send --to me [--one-way] "正文"  默认连接当前会话，--one-way 仅单向发送
   send --to 收件人 "正文"     以本人身份单向发送给同事
-  send --group 群名或群ID "正文"  以本人身份单向发送群消息
+  send --group 群名或群ID [--at 成员] "正文"  以本人身份单向发送群消息
   send --to 收件人 --file 路径  常见图片直接展示，其他文件作为附件
   connect [--agent 名称]     连接本机正在执行的会话，自动通知本人并接收引用回复
   disconnect [--ref 编号|--all] 撤销授权并断开连接，不中止本地任务
@@ -125,6 +125,10 @@ func (c *command) parse(args []string, input io.Reader) error {
 		f.BoolVar(&stdin, "stdin", false, "从标准输入读取正文，超过 16 KiB 自动转 Markdown 文件")
 		f.StringVar(&file, "file", "", "本地图片或文件，不能同时传正文或 --stdin")
 		f.StringVar(&c.Group, "group", "", "群全名或群 ID，仅单向发送，与 --to 互斥")
+		f.Func("at", "按群内姓名或 open_id @ 成员，可重复指定，仅限 16 KiB 以内的群聊正文", func(value string) error {
+			c.Mentions = append(c.Mentions, strings.TrimSpace(value))
+			return nil
+		})
 		f.StringVar(&c.To, "to", "", "收件人姓名、企业邮箱或 me")
 		f.StringVar(&c.Department, "department", "", "部门关键词，仅用于同事消歧")
 	}
@@ -205,6 +209,9 @@ func (c *command) parse(args []string, input io.Reader) error {
 		}
 		c.Via = f.Arg(0)
 	case "send":
+		if seen["at"] && (seen["file"] || !c.ValidMentions()) {
+			return commandError{"INVALID_MENTION", errors.New(messages["INVALID_MENTION"])}
+		}
 		if seen["group"] {
 			if seen["one-way"] || seen["to"] || seen["department"] || strings.TrimSpace(c.Group) == "" {
 				return bad
@@ -237,7 +244,7 @@ var examples = map[string]string{
 	"init": "init [--json]", "doctor": "doctor [--via feishu]", "config": "config [--json]",
 	"status": "status [--agent 名称] [--session 会话]", "agents": "agents [init codex | init dsh | init codex dsh] [--json]", "channels": "channels [init feishu | remove 渠道 | set-default 渠道] [--json]",
 	"logs": "logs [-n 50] [-f] [--agent codex]", "sessions": "sessions [--json]", "stop": "stop （停止整个服务）",
-	"send":    `send --to me [--one-way] --stdin  或  mazai send --to 张三 --file review.md  或  mazai send --group 研发组 "检查完成"`,
+	"send":    `send --to me [--one-way] --stdin  或  mazai send --to 张三 --file review.md  或  mazai send --group 研发组 --at 张三 --at 李四 "检查完成"`,
 	"connect": "connect [--agent codex|deepseek] [--session 会话]", "disconnect": "disconnect [--session 会话 [--agent 名称] | --ref 编号 | --all]",
 }
 
