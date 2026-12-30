@@ -52,6 +52,7 @@ type Diagnosis struct {
 }
 
 type Request struct {
+	Early                                                     *Prompt  `json:"early,omitempty"`
 	Mentions                                                  []string `json:"mentions,omitempty"`
 	AgentBinDir                                               string   `json:"agent_bin_dir,omitempty"`
 	File                                                      *File    `json:"file,omitempty"`
@@ -130,6 +131,7 @@ type Hub struct {
 	EnsureListening  func(context.Context) *Result
 	Log              LogEvent // set before serving requests
 	approve          Approve
+	early            map[string]*earlyApproval
 	prompting        map[string]context.CancelFunc
 	channel          Channel
 	owner            string
@@ -145,7 +147,7 @@ type Hub struct {
 
 func New(ch Channel, owner string, demo bool, approve Approve) *Hub {
 	return &Hub{started: time.Now(), channel: ch, owner: owner, demo: demo, approve: approve,
-		prompting: make(map[string]context.CancelFunc), grants: make(map[string]grant), connections: make(map[string]*connection),
+		early: make(map[string]*earlyApproval), prompting: make(map[string]context.CancelFunc), grants: make(map[string]grant), connections: make(map[string]*connection),
 		AuthorizationTTL: DefaultAuthorizationTTL, IdleTimeout: 30 * time.Minute, poll: 2 * time.Second}
 }
 
@@ -167,6 +169,9 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	}
 	if !AgentName.MatchString(r.Agent) {
 		return Error("INVALID_AGENT")
+	}
+	if r.Early != nil && r.Op != "prepare" {
+		return Error("INVALID_ARGUMENT")
 	}
 	if len(r.Mentions) > 0 && !r.ValidMentions() {
 		return Error("INVALID_MENTION")
@@ -193,6 +198,9 @@ func (h *Hub) Do(ctx context.Context, r Request) (result *Result) {
 	}
 	if (r.All || r.Ref != "") && (r.Op != "disconnect" || r.All && r.Ref != "" || r.Session != "" && r.Session != "default") {
 		return Error("INVALID_ARGUMENT")
+	}
+	if r.Op == "prepare" {
+		return h.prepare(r)
 	}
 	if r.Op == "connect" {
 		return h.connect(ctx, r)

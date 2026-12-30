@@ -48,6 +48,56 @@ func (a Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 	if !threadID.MatchString(id) {
 		return nil, errProtocol
 	}
+	return a.open(ctx, id)
+}
+
+const PluginID = "mazai@mazai-local"
+
+// Installation and hook trust are separate Codex decisions. Only read trust.
+func HookStatus(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "unknown"
+	}
+	s, err := (Adapter{}).open(ctx, "")
+	if err != nil {
+		return "unknown"
+	}
+	defer s.Close()
+	var result struct {
+		Data []struct {
+			Hooks []struct {
+				PluginID, EventName, TrustStatus string
+				Enabled                          bool
+			}
+		}
+	}
+	if s.call(ctx, "hooks/list", params{"cwds": []string{home}}, &result) != nil {
+		return "unknown"
+	}
+	for _, group := range result.Data {
+		for _, hook := range group.Hooks {
+			if hook.PluginID == PluginID && hook.EventName == "userPromptSubmit" {
+				if !hook.Enabled {
+					return "disabled"
+				}
+				switch hook.TrustStatus {
+				case "trusted", "managed":
+					return "ready"
+				case "untrusted", "modified":
+					return "review_required"
+				default:
+					return "unknown"
+				}
+			}
+		}
+	}
+	return "uninitialized"
+}
+
+func (a Adapter) open(ctx context.Context, id string) (*session, error) {
 	dir := a.binDir
 	if dir == "" {
 		dir = BinDir()
@@ -56,7 +106,12 @@ func (a Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 		return nil, errProtocol
 	}
 	cmd := exec.Command(filepath.Join(dir, "codex"), "app-server", "--listen", "stdio://")
-	cmd.Env = []string{}
+	if id == "" {
+		cmd.Dir, _ = os.UserHomeDir()
+		if v := os.Getenv("CODEX_HOME"); filepath.IsAbs(v) {
+			cmd.Env = append(cmd.Env, "CODEX_HOME="+v)
+		}
+	}
 	// npm's codex launcher may also need the adjacent node executable.
 	path := dir
 	if inherited := os.Getenv("PATH"); inherited != "" {
@@ -83,7 +138,7 @@ func (a Adapter) Open(ctx context.Context, id string) (agent.Session, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.2.0"}, "capabilities": params{"experimentalApi": true}}, nil)
+	err = s.call(ctx, "initialize", params{"clientInfo": params{"name": "mazai", "version": "1.3.0"}, "capabilities": params{"experimentalApi": true}}, nil)
 	if err == nil {
 		err = json.NewEncoder(s.input).Encode(params{"method": "initialized"})
 	}
@@ -113,7 +168,7 @@ func (s *session) call(ctx context.Context, method string, p params, dest any) e
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { s.cmd.Process.Kill() })
 	defer stop()
-	if method != "initialize" {
+	if method != "initialize" && s.id != "" {
 		p["threadId"] = s.id
 	}
 	s.seq++

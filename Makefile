@@ -24,6 +24,7 @@ vet:
 	$(GO) vet ./...
 
 test:
+	node scripts/check-branding.mjs
 	node --test tests/dsh.test.mjs
 	$(GO) test -race ./...
 

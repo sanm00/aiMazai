@@ -12,7 +12,7 @@
 
 Ask Codex or DeepSeek Harness (DSH) to review a PR on your Mac. Read the final answer on Feishu and quote the latest bot message to continue in that same thread. Other agents can send one-way messages and files.
 
-**v1.2.0** · [Releases](https://github.com/sanm00/aiMazai/releases) · [Usage](docs/usage.md) · [Development](docs/development.md)
+**v1.3.0** · [Releases](https://github.com/sanm00/aiMazai/releases) · [Usage](docs/usage.md) · [Development](docs/development.md)
 
 ## Installation
 
@@ -20,7 +20,9 @@ Download the [macOS release](https://github.com/sanm00/aiMazai/releases) for App
 
 The installer uses an existing user-owned CLI path or `~/.local/bin/mazai`. If necessary, add `~/.local/bin` to PATH. During Feishu setup, the [Feishu CLI](https://github.com/larksuite/cli) is reused from PATH or downloaded into `~/.mazai/bin` with a pinned SHA-256. Codex and DSH themselves are separate prerequisites.
 
-Run `mazai init` to prepare the local data directory. List available channels with `mazai channels` and check host readiness with `mazai agents`. Choose `mazai agents init codex`, `mazai agents init dsh` or `mazai agents init codex dsh` to install the shared Skill and, for DSH, the embedded plugin archive. Run `mazai channels init feishu` to install the Feishu CLI if needed, sign in, bind your account and run permission checks. Existing bindings are reused. Restart the selected host. Stop active tasks and run `mazai stop` before upgrading. Changed Skill files are backed up under `~/.mazai`. To uninstall only the DSH plugin, quit DSH and run `sh scripts/install-dsh.sh remove` from the release folder.
+Run `mazai init` to prepare the local data directory. List available channels with `mazai channels` and check host readiness with `mazai agents`. Choose `mazai agents init codex`, `mazai agents init dsh` or `mazai agents init codex dsh` to install the shared Skill and the selected native plugins. Run `mazai channels init feishu` to install the Feishu CLI if needed, sign in, bind your account and run permission checks. Existing bindings are reused. Restart the selected host. Stop active tasks and run `mazai stop` before upgrading. Changed Skill files are backed up under `~/.mazai`. To uninstall only the DSH plugin, quit DSH and run `sh scripts/install-dsh.sh remove` from the release folder.
+
+Both plugins register from local directories under `~/.mazai/plugins/`. If `mazai agents` reports `review_required`, review Mazai’s `UserPromptSubmit` in Codex with `/hooks` or Settings → Hooks. Codex can require a new review after a plugin change. On explicit takeover or completion requests such as “由马仔接管”, the plugin can open the usual Mac approval dialog as soon as the prompt arrives. The Skill still runs `mazai connect` to verify the current session and input. If early prompting is unavailable, the usual connection flow still applies.
 
 Source builds require Go 1.23+ and npm for packaging the DSH plugin. Run `go install -trimpath .` with the Go binary directory on PATH, then `mazai init`.
 

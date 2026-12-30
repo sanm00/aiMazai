@@ -225,16 +225,7 @@ def codex_path(env, home):
     folder = home / "codex only"
     folder.mkdir()
     binary = folder / "codex"
-    binary.write_text("""#!/bin/sh
-set -eu
-test "$1" = app-server
-test "$(command -v codex)" = "$0"
-read -r init
-echo '{"id":1,"result":{}}'
-read -r initialized
-read -r thread
-echo '{"id":2,"result":{"thread":{"id":"not-a-real-thread"}}}'
-""")
+    shutil.copyfile(ROOT / "tests/fixtures/codex.sh", binary)
     binary.chmod(0o700)
     caller = dict(env, PATH=f"{folder}:{env['PATH']}", CODEX_THREAD_ID="10000000-0000-4000-9000-000000000000")
     assert not shutil.which("codex", path=env["PATH"])

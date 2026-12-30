@@ -15,6 +15,13 @@ function plainText(message) {
       message.content[0].type === 'text') return message.content[0].text
 }
 
+// Desktop appends its own context to the turn using user/message events.
+// Only these host-owned sources are metadata. A user's text (even if it
+// looks like a reminder), unknown sources and unmatched answers still count.
+const hostContext = new Set([
+  'runtime-context', 'ptc-mode', 'skill-catalog', 'time-context', 'agent-instructions'
+])
+
 function matches(message, item) {
   return item && message.id === item.QueueID && plainText(message) === item.Input.Text
 }
@@ -98,6 +105,7 @@ export class Session {
         break
       }
       case 'user/message':
+        if (hostContext.has(data.source?.kind)) break
         this.final = ''
         if (this.isAnswer(data)) this.questions.delete(data.source.callId)
         else this.inputs.push(this.input(data))

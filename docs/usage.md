@@ -30,6 +30,8 @@ mazai send --group 研发群 --at 张三 --stdin < review.md
 
 ## 完成后通知与连续对话
 
+提交「由马仔接管」「完成后用马仔通知我」等明确请求时，原生插件可提前请求本机授权。Codex 首次使用或插件变更后，请在 `/hooks` 或设置 → Hooks 中审核马仔的 `UserPromptSubmit`。DSH 安装后重启桌面端。插件未触发时沿用原有的连接授权流程。拒绝或超时后不会自动重试。
+
 需要完成后通知时，让 Skill 在当前任务开始时运行 `connect`。两个宿主都能自动识别。显式指定宿主时，Codex 使用 `--agent codex`，DSH 使用 `--agent deepseek`（也接受 `dsh`）。只有 Codex 支持从另一终端用 `--session` 指定执行中的线程 UUID。
 
 ```sh
@@ -63,7 +65,7 @@ mazai disconnect
 
 ## 诊断与管理
 
-- `mazai agents` 显示宿主是否已安装及接入状态。`uninitialized` 表示尚未就绪，`offline` 表示 DSH 插件已登记但桥接未连接，`ready` 表示所需组件已就绪。实际会话读取及队列能力在连接时验证，排队写入以实际回执为准。
+- `mazai agents` 显示宿主是否已安装及接入状态。`uninitialized` 表示尚未就绪，Codex 的 `review_required` 表示需审核 Hook，`disabled` 表示 Hook 已停用，`unknown` 表示未能核实。`offline` 表示 DSH 插件已登记但桥接未连接，`ready` 表示所需组件已就绪。实际会话读取及队列能力在连接时验证，排队写入以实际回执为准。
 - `mazai channels init feishu` 在本机终端按需安装飞书 CLI，引导登录、绑定并预检权限。重复执行时复用已有授权和匹配的绑定。`mazai doctor` 预检账号及飞书命令，不发消息。真实收发要求本机已有 lark-cli 登录。预检不保证线上权限和消息送达。
 - `mazai channels` 查看绑定和订阅。服务停止后用 `channels init feishu`、`channels remove feishu` 或 `channels set-default feishu` 管理。当前只提供飞书。单次指定 `--via` 不会切换运行中的服务。
 - `mazai config` 脱敏展示配置。默认目录 `~/.mazai` 为 0700，含绑定的 `config.json` 为 0600。自定义 `serve --live --config` 仅加载偏好。

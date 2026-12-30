@@ -12,7 +12,7 @@
 
 在 Mac 上让 Codex 或 DeepSeek Harness（DSH）审查 PR，出门后在飞书看结果。引用机器人的最新消息回复「修复第一条」，Agent 就在原会话里继续处理。你也可以让任何能运行 CLI 的 Agent 单独把结果发给同事或内部群。
 
-**v1.2.0** · [使用手册](docs/usage.md) · [开发和测试](docs/development.md) · [安全边界](SECURITY.md) · [已发布版本](https://github.com/sanm00/aiMazai/releases)
+**v1.3.0** · [使用手册](docs/usage.md) · [开发和测试](docs/development.md) · [安全边界](SECURITY.md) · [已发布版本](https://github.com/sanm00/aiMazai/releases)
 
 ## 按需安装（macOS）
 
@@ -27,9 +27,13 @@
 | 需要什么 | 命令 | 安装内容 |
 | --- | --- | --- |
 | 飞书 | `mazai channels init feishu` | 按需安装飞书 CLI，引导登录、绑定并预检权限 |
-| Codex | `mazai agents init codex` | 共享 [Skill](skills/mazai/SKILL.md)，使用已有 Codex CLI |
+| Codex | `mazai agents init codex` | 共享 [Skill](skills/mazai/SKILL.md) 和 Codex 本地插件，需已有 Codex CLI |
 | DeepSeek Harness | `mazai agents init dsh` | 共享 Skill 和 DSH 本地插件 |
-| 两个宿主 | `mazai agents init codex dsh` | 共享 Skill 只安装一次，安装 DSH 本地插件 |
+| 两个宿主 | `mazai agents init codex dsh` | 两个本地插件，共享 Skill 只安装一次 |
+
+**Codex 首次安装**后，如果 `mazai agents` 显示 `review_required`，请在 Codex 的 `/hooks` 或设置 → Hooks 中审核马仔的 `UserPromptSubmit`。Hook 定义变更时可能需要重新审核。审核前仍可由 Skill 按原流程请求授权。
+
+两个宿主都从本机目录登记插件，分别使用 `~/.mazai/plugins/codex/` 和 `~/.mazai/plugins/dsh/`。说「由马仔接管」或「评审改动，完成后用马仔通知我」时，插件会尽早弹出原有的本机会话授权。确认后，Skill 仍须调用 `mazai connect` 核对当前输入才会开始转发。
 
 首次登录或更换飞书账号时运行 `mazai channels init feishu`，核对账号和应用后输入 `yes`。以后可以随时追加安装其他宿主，无需重新绑定。选择宿主只影响本次安装，不卸载其他组件，也不自动连接会话。
 
@@ -41,7 +45,7 @@
 
 升级前先核实未完成任务，用正在使用的 CLI 执行 `mazai stop`，然后双击新发行包的安装程序。停止服务会清空会话授权，保留飞书绑定。共享 Skill 中有差异的同名文件会先备份到 `~/.mazai/skill-backup-*`。
 
-仅维护 DSH 插件时，退出桌面端，在解压目录运行 `sh scripts/install-dsh.sh` 或 `sh scripts/install-dsh.sh remove`，再重启 DSH。插件压缩包保存在 desktop 目录，安装完成后可删除发行包解压目录。实测 Codex CLI 0.180.0 和 DSH Desktop 0.3.0-rc.5。
+仅维护 DSH 插件时，退出桌面端，在解压目录运行 `sh scripts/install-dsh.sh` 或 `sh scripts/install-dsh.sh remove`，再重启 DSH。请保留 `~/.mazai/plugins/`，通过安装程序安装后可以删除发行包解压目录。实测 Codex CLI 0.180.0 和 DSH Desktop 0.3.0-rc.5。
 
 ### 从源码安装
 

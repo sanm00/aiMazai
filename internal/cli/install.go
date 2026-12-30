@@ -52,6 +52,9 @@ func desktopProfile(home string) string {
 
 func (c command) installHosts(ctx context.Context, dir string) error {
 	home := filepath.Dir(dir)
+	if err := linkPluginCLI(dir); err != nil {
+		return err
+	}
 	dsh := "skipped"
 	if c.hosts["deepseek"] {
 		if !desktopInstalled() {
@@ -74,10 +77,18 @@ func (c command) installHosts(ctx context.Context, dir string) error {
 	}
 	codexStatus := "skipped"
 	if c.hosts["codex"] {
-		codexStatus = "ready"
 		if codex.BinDir() == "" {
 			codexStatus = "cli_not_found"
-			fmt.Fprintln(os.Stderr, "未在 PATH 中找到 Codex CLI。共享 Skill 可以安装，接续 Codex 前需要先安装并登录宿主。")
+			fmt.Fprintln(os.Stderr, "未在 PATH 中找到 Codex CLI。共享 Skill 可以安装。请安装并登录 Codex 后重跑 mazai agents init codex。")
+		} else {
+			var err error
+			codexStatus, err = installCodex(ctx, c.assets, dir)
+			if err != nil {
+				return err
+			}
+			if codexStatus != "ready" {
+				fmt.Fprintln(os.Stderr, "Codex 插件已安装，提前授权尚未确认可用。请在 Codex 的 /hooks 或设置 → Hooks 中检查并信任马仔的 UserPromptSubmit。")
+			}
 		}
 	}
 	backup, err := installSkill(c.assets, home, dir)
@@ -91,6 +102,9 @@ func (c command) installHosts(ctx context.Context, dir string) error {
 		return writeJSON(map[string]any{"status": "installed", "components": map[string]string{"skill": "ready", "dsh": dsh, "codex": codexStatus}})
 	}
 	fmt.Println("马仔共享 Skill 已就绪。")
+	if codexStatus == "ready" {
+		fmt.Println("Codex 插件已就绪。")
+	}
 	if dsh == "installed" {
 		fmt.Println("已安装 DSH 插件，请重新打开 DeepSeek Harness。")
 	} else if dsh == "ready" {
@@ -99,40 +113,42 @@ func (c command) installHosts(ctx context.Context, dir string) error {
 	return nil
 }
 
-func registeredArchive(profile string) string {
+// Verify the declared source, the actual Desktop link and every bundled file.
+func pluginIntact(assets fs.FS, profile, root string) bool {
 	manifest, _ := os.ReadFile(filepath.Join(profile, "package.json"))
 	var cfg struct {
 		Dependencies map[string]string
 		DSH          struct{ Profile struct{ Bundles []string } }
 	}
 	if json.Unmarshal(manifest, &cfg) != nil || !slices.Contains(cfg.DSH.Profile.Bundles, "mazai") {
-		return ""
-	}
-	name, ok := strings.CutPrefix(cfg.Dependencies["mazai"], "file:")
-	if !ok || filepath.Base(name) != name || !strings.HasPrefix(name, "mazai-") || !strings.HasSuffix(name, ".tgz") {
-		return ""
-	}
-	return name
-}
-
-// An intact archive in the profile doesn't imply that pnpm materialized
-// every file. Compare the installed files against the embedded bundle.
-func pluginIntact(assets fs.FS, profile, name string) bool {
-	if name == "" {
 		return false
 	}
-	archive := filepath.Join(profile, name)
-	st, err := os.Lstat(archive)
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+	name, ok := strings.CutPrefix(cfg.Dependencies["mazai"], "link:")
+	if !ok || name == "" {
 		return false
 	}
-	files, err := fs.Glob(assets, "plugins/mazai-*.tgz")
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(profile, name)
+	}
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return false
+	}
+	local, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	for _, path := range []string{name, filepath.Join(profile, "node_modules", "mazai")} {
+		if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != local {
+			return false
+		}
+	}
+	files, err := fs.Glob(assets, "plugins/dsh/mazai-*.tgz")
 	if err != nil || len(files) > 1 {
 		return false
 	}
-	installed := os.DirFS(filepath.Join(profile, "node_modules", "mazai"))
+	installed := os.DirFS(local)
 	matches := func(file string, want []byte) bool {
-		st, err := fs.Stat(installed, file)
+		st, err := os.Lstat(filepath.Join(local, file))
 		if err != nil || !st.Mode().IsRegular() || st.Size() != int64(len(want)) {
 			return false
 		}
@@ -141,7 +157,7 @@ func pluginIntact(assets fs.FS, profile, name string) bool {
 	}
 	if len(files) == 0 {
 		// Source builds embed the unpacked plugin.
-		for _, file := range []string{"package.json", "index.js", "session.js", "cordis.patch.yml", "locale/en.json", "locale/zh.json", "docs/DETAIL.md", "docs/DETAIL.zh.md"} {
+		for _, file := range []string{"package.json", "icon.svg", "index.js", "session.js", "cordis.patch.yml", "locale/en.json", "locale/zh.json", "docs/DETAIL.md", "docs/DETAIL.zh.md"} {
 			want, err := fs.ReadFile(assets, "plugins/dsh/"+file)
 			if err != nil || !matches(file, want) {
 				return false
@@ -150,11 +166,7 @@ func pluginIntact(assets fs.FS, profile, name string) bool {
 		return true
 	}
 	want, err := fs.ReadFile(assets, files[0])
-	if err != nil || int64(len(want)) != st.Size() {
-		return false
-	}
-	current, err := os.ReadFile(archive)
-	if err != nil || !bytes.Equal(want, current) {
+	if err != nil {
 		return false
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(want))
@@ -179,8 +191,8 @@ func pluginIntact(assets fs.FS, profile, name string) bool {
 }
 
 func installPlugin(ctx context.Context, assets fs.FS, dir, profile string, running bool) (string, error) {
-	registered := registeredArchive(profile)
-	if pluginIntact(assets, profile, registered) {
+	root := filepath.Join(dir, "plugins", "dsh")
+	if pluginIntact(assets, profile, root) {
 		return "ready", nil
 	}
 	if running {
@@ -203,25 +215,22 @@ func installPlugin(ctx context.Context, assets fs.FS, dir, profile string, runni
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, "/bin/sh", filepath.Join(tmp, "scripts", "install-dsh.sh"))
-	if registered != "" {
-		cmd.Args = append(cmd.Args, "repair")
-	}
 	cmd.Dir = tmp
 	cmd.Stderr = os.Stderr
 	if err = cmd.Run(); err != nil {
 		return "", fmt.Errorf("DSH 插件安装失败，请检查桌面端版本和依赖后重试。%w", err)
 	}
-	if !pluginIntact(assets, profile, registeredArchive(profile)) {
+	if !pluginIntact(assets, profile, root) {
 		return "", errors.New("DSH 插件安装后文件校验失败")
 	}
 	return "installed", nil
 }
 
-var skillFiles = []string{"SKILL.md", "agents/openai.yaml"}
+var skillFiles = []string{"SKILL.md", "agents/openai.yaml", "assets/icon.svg"}
 
 func installSkill(assets fs.FS, home, dir string) (string, error) {
 	base := filepath.Join(home, ".agents", "skills", "mazai")
-	for _, path := range []string{filepath.Join(home, ".agents"), filepath.Dir(base), base, filepath.Join(base, "agents")} {
+	for _, path := range []string{filepath.Join(home, ".agents"), filepath.Dir(base), base, filepath.Join(base, "agents"), filepath.Join(base, "assets")} {
 		if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
 			return "", err
 		}
@@ -268,22 +277,26 @@ func installSkill(assets fs.FS, home, dir string) (string, error) {
 		pending = append(pending, change{target, data})
 	}
 	for _, item := range pending {
-		tmp, err := os.CreateTemp(filepath.Dir(item.path), ".mazai-*")
-		if err != nil {
-			return "", err
-		}
-		defer os.Remove(tmp.Name())
-		_, err = tmp.Write(item.data)
-		closeErr := tmp.Close()
-		if err != nil {
-			return "", err
-		}
-		if closeErr != nil {
-			return "", closeErr
-		}
-		if err = os.Rename(tmp.Name(), item.path); err != nil {
+		if err := writeInstalledFile(item.path, item.data); err != nil {
 			return "", err
 		}
 	}
 	return backup, nil
+}
+
+func writeInstalledFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".mazai-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }

@@ -5,13 +5,14 @@
 1. 按 Mac 芯片下载并校验发行包，完整解压。如果准备选 DSH，请先打开一次 DeepSeek Harness Desktop，再按 ⌘Q 退出。
 2. 双击「安装马仔.command」。安装马仔 CLI 并初始化本地数据目录。
 3. 按需选择宿主，直接回车仅保留核心安装。
-   1  Codex                 安装共享 Skill，使用已有 Codex CLI
+   1  Codex                 使用已有 Codex CLI 安装本地插件和共享 Skill
    2  DeepSeek Harness      安装共享 Skill 和本地 DSH 插件
    3  两者都安装             共享 Skill 只安装一次
 4. 首次使用飞书时，选择 y，缺少飞书 CLI 时会自动下载并校验。按提示登录并核对账号，输入 yes 确认绑定。已有绑定请直接回车跳过。也可以稍后单独绑定。
-5. 重新打开所选宿主，在新会话中说「请计算 23 × 17，完成后用马仔把结果发给我」。
+5. 重新打开所选宿主。若 mazai agents 显示 review_required，在 Codex 的 /hooks 或设置 → Hooks 中审核马仔 UserPromptSubmit。
+6. 在新会话中说「请计算 23 × 17，完成后用马仔把结果发给我」。
 
-首次接续需要在 Mac 上批准。收到飞书消息后，引用该消息回复「把结果再加 9」。原会话应继续计算并返回 400。
+首次接续需要在 Mac 上批准。插件可在提交接管或完成通知请求时提前弹窗。收到飞书消息后，引用该消息回复「把结果再加 9」。原会话应继续计算并返回 400。
 
 已有新版 mazai 命令？
 
@@ -32,5 +33,6 @@
 · 找不到 mazai？全新安装默认位置为 ~/.local/bin/mazai。可以直接运行 ~/.local/bin/mazai agents init codex，也可以将 ~/.local/bin 加入 PATH。
 · DSH 尚未初始化？打开一次并退出，运行 mazai agents init dsh。无需自行解压 .tgz、安装 npm 或配置 DSH 官方飞书插件。
 · 升级前先结束转发任务并运行 mazai stop，再双击新版本的安装程序并选择要更新的宿主。Skill 的同名文件如有改动，会备份到 ~/.mazai/skill-backup-*。
-· 查看飞书绑定和权限预检用 mazai doctor，检查 DSH 插件用 mazai agents。二者都不会发送消息。
+· 查看飞书绑定和权限预检用 mazai doctor，检查两个宿主的插件用 mazai agents。二者都不会发送消息。
+· 两个插件的本机目录为 ~/.mazai/plugins/codex/ 和 ~/.mazai/plugins/dsh/。请保留 ~/.mazai/plugins/。
 · 安装程序不安装 Codex 或 DSH 本体。需要接续 Codex 时，请确保 Codex CLI 在 Agent 的 PATH 中。

@@ -6,6 +6,7 @@ version=${1:-dev}
 case "$version" in
   *[!A-Za-z0-9._-]*|.*|-*) echo "invalid version" >&2; exit 2 ;;
 esac
+node scripts/check-branding.mjs
 mkdir -p dist
 stage=$(mktemp -d "$PWD/dist/.package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -19,15 +20,16 @@ case "$version" in
 esac
 for arch in arm64 amd64; do
   name="mazai-${version}-darwin-${arch}"
-  mkdir -p "$stage/$name/plugins"
-  cp "$stage/$plugin" "$stage/$name/plugins/"
+  mkdir -p "$stage/$name/plugins/dsh"
+  cp -R plugins/codex "$stage/$name/plugins/"
+  cp "$stage/$plugin" "$stage/$name/plugins/dsh/"
   install -m 755 scripts/install.command "$stage/$name/安装马仔.command"
   cp docs/install.txt "$stage/$name/安装说明.txt"
   sed 's|docs/install.txt|安装说明.txt|g' README.md > "$stage/$name/README.md"
   for file in LICENSE go.mod README.en.md SECURITY.md CHANGELOG.md CONTRIBUTING.md \
       scripts/install-dsh.sh \
       docs/usage.md docs/development.md docs/host-integration.md examples/config.example.json \
-      skills/mazai/SKILL.md skills/mazai/agents/openai.yaml; do
+      skills/mazai/SKILL.md skills/mazai/agents/openai.yaml skills/mazai/assets/icon.svg; do
     mkdir -p "$stage/$name/$(dirname "$file")"
     cp "$file" "$stage/$name/$file"
   done

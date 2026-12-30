@@ -14,11 +14,11 @@ import (
 	"mazai/internal/cli"
 )
 
-var version = "v1.2.0"
+var version = "v1.3.0"
 
 // Release builds embed the prepacked plugin. A source build embeds its sources.
 //
-//go:embed skills/mazai/SKILL.md skills/mazai/agents/openai.yaml scripts/install-dsh.sh plugins
+//go:embed skills/mazai/SKILL.md skills/mazai/agents/openai.yaml skills/mazai/assets/icon.svg scripts/install-dsh.sh plugins all:plugins/codex
 var assets embed.FS
 
 func main() {

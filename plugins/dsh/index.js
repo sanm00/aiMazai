@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
@@ -83,6 +84,33 @@ async function clearStale() {
   }
 }
 
+// Observe admission before the model takes a step. The plugin never opens
+// a remote connection. Only a subsequent connect can claim this decision.
+export function nativeInput(ctx, instances, agent, message) {
+  if (message?.source?.kind !== 'user' || message.content?.length !== 1 ||
+      message.content[0].type !== 'text' || !/马仔|mazai/i.test(message.content[0].text) ||
+      instances.get(agent)?.remote?.id === message.id) return
+  const local = new Session(ctx, agent.id, instances)
+  if (local.agent !== agent) return
+  const input = local.input(message)
+  return { hook_event_name: 'agent/inbox/inserted', session_id: agent.id,
+    instance: local.instance, cwd: local.project, message: message.id,
+    digest: input.Text, prompt: message.content[0].text }
+}
+
+function prepare(ctx, instances, { agent, message }) {
+  try {
+    const event = nativeInput(ctx, instances, agent, message)
+    if (!event) return
+    const child = spawn(join(dir, 'plugins', 'mazai'), ['_prompt', 'deepseek'], {
+      stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000
+    })
+    child.on('error', () => {})
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify(event))
+  } catch { /* Fall back to the normal Skill flow on unsupported sessions. */ }
+}
+
 export async function apply(ctx) {
   const instances = new WeakMap()
   const sockets = new Set()
@@ -103,6 +131,7 @@ export async function apply(ctx) {
     await once(server, 'listening')
     server.on('error', shutdown)
     chmodSync(path, 0o600)
+    ctx.on('agent/inbox/inserted', event => prepare(ctx, instances, event))
     ctx.on('dispose', shutdown)
   } catch {
     shutdown()

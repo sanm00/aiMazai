@@ -1,0 +1,12 @@
+{
+  "name": "mazai-local",
+  "interface": { "displayName": "Mazai" },
+  "plugins": [
+    {
+      "name": "mazai",
+      "source": { "source": "local", "path": "./plugins/mazai" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

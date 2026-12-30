@@ -8,6 +8,16 @@ export DSH_HOME="$HOME/.dsh"
 profile="$DSH_HOME/profiles/desktop"
 mkdir -p "$profile"
 echo '{"name":"test-profile","private":true,"dsh":{"profile":{"bundles":[]}}}' > "$profile/package.json"
+# Reproduce migration from a file: dependency with the same version. The
+# manager can update package.json without changing its node_modules link.
+if [ ! -f plugins/dsh/package.json ]; then
+  dsh="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+  [ -x "$dsh" ] || dsh="$HOME$dsh"
+  for archive in plugins/dsh/mazai-*.tgz; do
+    cp "$archive" "$profile/"
+    "$dsh" plugin --profile desktop add "mazai@file:${archive##*/}" --offline --ignore-scripts
+  done
+fi
 for action in install install remove; do
   if [ -f plugins/dsh/package.json ]; then
     sh scripts/install-dsh.sh "$action"
@@ -26,16 +36,20 @@ const profile = process.argv[2]
 const pkg = require(profile + '/package.json')
 const installed = profile + '/node_modules/mazai'
 const manifest = require(installed + '/package.json')
-const name = 'mazai-' + manifest.version + '.tgz'
 assert.equal(manifest.name, 'mazai')
-assert.equal(pkg.dependencies.mazai, 'file:' + name)
+const path = require('node:path')
+const target = path.join(process.env.HOME, '.mazai/plugins/dsh')
+assert.ok(pkg.dependencies.mazai.startsWith('link:'))
+assert.equal(path.resolve(profile, pkg.dependencies.mazai.slice(5)), target)
 assert.deepEqual(pkg.dsh.profile.bundles, ['mazai'])
-assert.ok(fs.realpathSync(installed).startsWith(fs.realpathSync(profile) + '/'))
-const archive = fs.readFileSync(profile + '/' + name)
-if (fs.existsSync('plugins/' + name)) assert.deepEqual(archive, fs.readFileSync('plugins/' + name))
+assert.equal(fs.realpathSync(installed), target)
 JS
-    for file in index.js session.js cordis.patch.yml package.json locale/en.json locale/zh.json docs/DETAIL.md docs/DETAIL.zh.md; do
-      tar -xOf "$profile"/mazai-*.tgz "package/$file" | cmp - "$profile/node_modules/mazai/$file"
+    for file in icon.svg index.js session.js cordis.patch.yml package.json locale/en.json locale/zh.json docs/DETAIL.md docs/DETAIL.zh.md; do
+      if [ -f plugins/dsh/package.json ]; then
+        cmp "plugins/dsh/$file" "$profile/node_modules/mazai/$file"
+      else
+        tar -xOf plugins/dsh/mazai-*.tgz "package/$file" | cmp - "$profile/node_modules/mazai/$file"
+      fi
     done
   fi
 done

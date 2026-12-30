@@ -1,12 +1,12 @@
 # 马仔多宿主接入设计
 
-**状态**　v1.1.0 已实现 Codex 和 DeepSeek Harness（DSH）双向接续。DSH 以 Desktop 0.3.0-rc.5 的原生会话引擎进行隔离验证。
+**状态**　v1.3.0 支持 Codex 和 DeepSeek Harness（DSH）原生插件提前请求会话授权。DSH 以 Desktop 0.3.0-rc.5 的原生会话引擎进行隔离验证。
 
 ## 1. 用户如何使用
 
 在任一宿主说“评审代码，完成后用马仔通知我”。中途在本机回答确认问题，完成后在飞书收到完整结果。引用最新通知回复“修复第一条”，任务在原会话中继续。引用回复“结束”可撤销授权。
 
-沿用共享 Skill、现有命令和飞书绑定。日常无需选择宿主、填写会话 ID、端口或 Token。保留本机首次授权及宿主原有工具审批。安装 DSH 支持时需向桌面端登记插件，详见第 5 节。
+沿用共享 Skill、现有命令和飞书绑定。日常无需选择宿主、填写会话 ID、端口或 Token。保留本机首次授权及宿主原有工具审批。安装所选宿主时登记对应的本地插件，详见第 5 节。
 
 ## 2. 服务与进程
 
@@ -14,6 +14,8 @@
 
 ```mermaid
 flowchart LR
+  N["Codex UserPromptSubmit"] --> C
+  D -->|agent/inbox/inserted| C
   S["共享 Skill"] --> C["mazai CLI"]
   C -->|本机请求| H["马仔后台服务"]
   H <-->|通知与引用回复| F["飞书"]
@@ -29,8 +31,14 @@ flowchart LR
 | --- | --- | --- |
 | Skill 与 CLI | 按用户请求调用，命令返回即退出 | 选择通知或发送，识别宿主和原会话 |
 | `mazai _service` | 首次需要时启动，同一本机用户共享 | 管理授权、连接、回执、飞书监听、去重、Markdown 和附件 |
-| `codex app-server` | Codex 适配器打开会话时启动，关闭时回收 | 读取轮次、查询队列、提交和撤回。仅使用 DSH 时不启动 |
+| `codex app-server` | 查询 Hook 状态或打开会话时启动，关闭时回收 | 读取轮次、查询队列、提交和撤回。仅使用 DSH 时不启动 |
 | DSH 插件 | 随 DeepSeek Desktop 加载和卸载 | 观察指定的活动会话，提交及撤回输入。无独立常驻进程，不持有飞书凭据 |
+
+### 提前请求授权
+
+Codex 在输入写入线程前异步触发，DSH 在本机用户消息入队时触发。两者都经标准输入把事件交给本机 CLI。CLI 仅为明确的接管或完成通知请求提交会话、目录、输入标识和摘要。服务在内存中暂存弹窗结果，此时没有有效授权、监听或转发。
+
+Skill 仍调用 `connect`。服务核对活动轮次、目录和最新输入。Codex 比对轮次及纯文本摘要，DSH 比对实例、消息 ID 和内容摘要。匹配时复用同一次确认或拒绝，批准后再次核实身份和输入，授权期从确认时计算。输入不匹配时不复用。直接 `send`、单向发送和群聊保留原流程。
 
 ### 是否移除 Codex App Server
 
@@ -68,7 +76,10 @@ DSH 插件使用[宿主会话标识](https://github.com/deepseek-ai/deepseek-har
 
 ## 5. 分发、升级与回退
 
-`mazai init` 只初始化核心环境。执行 `mazai agents init dsh` 或同时选择两个宿主才会安装 DSH 插件。两个架构的发行包使用同一份 `plugins/mazai-<版本>.tgz`。安装脚本将压缩包复制到 DSH desktop 目录，通过 `mazai@file:mazai-<版本>.tgz` 登记。依赖清单和锁文件只需记录相对路径。请保留 desktop 目录中的压缩包，供 DSH 重装依赖时使用。安装 DSH 支持时，使用桌面端自带的插件管理工具，检查桌面环境是否已初始化、版本是否兼容，再登记本地包。保留用户已有飞书绑定和其他插件。只使用 Codex 的用户无需安装 DSH 组件。
+`mazai init` 只初始化核心环境。`mazai agents init codex dsh` 安装共享 Skill 和两个插件，也可单选。两端通过 `~/.mazai/plugins/mazai` 调用已安装的 CLI，避免桌面环境 PATH 不同。
+
+- Codex CLI 登记 `~/.mazai/plugins/codex` 本地市场，安装并启用 `mazai@mazai-local`。通过 `hooks/list` 查询信任状态。只有用户在宿主中审核后，普通 Hook 才会生效。
+- DSH 的 `plugins/dsh/mazai-<版本>.tgz` 随包提供，安装时解压到 `~/.mazai/plugins/dsh`。桌面插件管理器用 `link:` 登记该目录。校验清单、实际链接与文件内容，旧版压缩包安装若仍被加载则重新登记。
 
 无需新增马仔配置项或手工编辑文件。DSH 会保存插件依赖和启用清单，首次安装或升级可能需要退出并重启桌面端。若要求宿主文件完全不变，则不能持久安装原生插件。回退时先停止相关连接，再通过官方工具卸载本插件或恢复兼容版本。[插件打包](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [桌面端 CLI](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md)
 

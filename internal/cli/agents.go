@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,7 +18,7 @@ var deepseek = &dsh.Adapter{}
 
 var agentAdapters = map[string]agent.Adapter{"codex": codex.Adapter{}, "deepseek": deepseek}
 
-func (c command) showAgents(home string) error {
+func (c command) showAgents(ctx context.Context, home string) error {
 	type info struct {
 		Name      string `json:"agent"`
 		Status    string `json:"status"`
@@ -32,6 +33,9 @@ func (c command) showAgents(home string) error {
 			break
 		}
 	}
+	root := filepath.Join(home, ".mazai", "plugins")
+	exe, err := os.Stat(filepath.Join(root, "mazai"))
+	linked := err == nil && exe.Mode().IsRegular() && exe.Mode().Perm()&0111 != 0
 	rows := make([]info, 0, len(agentAdapters))
 	for name := range agentAdapters {
 		row := info{Name: name, Status: "uninitialized"}
@@ -41,7 +45,7 @@ func (c command) showAgents(home string) error {
 			_, e := exec.LookPath("dsh")
 			row.Installed = e == nil || desktopInstalled()
 			profile := desktopProfile(home)
-			if skill && pluginIntact(c.assets, profile, registeredArchive(profile)) {
+			if skill && linked && pluginIntact(c.assets, profile, filepath.Join(root, "dsh")) {
 				row.Status = "offline"
 				if ready {
 					row.Status = "ready"
@@ -49,8 +53,8 @@ func (c command) showAgents(home string) error {
 			}
 		} else if name == "codex" {
 			row.Installed = codex.BinDir() != ""
-			if skill && row.Installed {
-				row.Status = "ready"
+			if skill && linked && row.Installed && codexSource(c.assets, filepath.Join(root, "codex"), false) == nil {
+				row.Status = codex.HookStatus(ctx)
 			}
 		}
 		rows = append(rows, row)

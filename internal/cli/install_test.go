@@ -39,6 +39,7 @@ func TestInitAndHostSelection(t *testing.T) {
 func TestSkillInstallPreservesEdits(t *testing.T) {
 	home, dir := t.TempDir(), t.TempDir()
 	data := fstest.MapFS{
+		"skills/mazai/assets/icon.svg":    &fstest.MapFile{Data: []byte("<svg/>")},
 		"skills/mazai/SKILL.md":           &fstest.MapFile{Data: []byte("skill")},
 		"skills/mazai/agents/openai.yaml": &fstest.MapFile{Data: []byte("yaml")},
 	}

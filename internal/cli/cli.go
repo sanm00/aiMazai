@@ -36,7 +36,7 @@ const usage = `AI 马仔 · Mazai
 
 宿主管理
   agents                     查看支持的宿主和初始化状态
-  agents init codex          检查 Codex 并安装共享 Skill
+  agents init codex          安装 Codex 插件和共享 Skill
   agents init dsh            检查 DSH 并安装共享 Skill 和插件
   agents init codex dsh      同时初始化两个宿主
 
@@ -263,6 +263,12 @@ func Run(ctx context.Context, args []string, version string, assets fs.FS) (int,
 		fmt.Println("mazai", version)
 		return 0, nil
 	}
+	if args[0] == "_prompt" {
+		if len(args) == 2 {
+			nativePrompt(ctx, args[1], os.Stdin)
+		}
+		return 0, nil
+	}
 	cmd := command{machine: !isTerminal(os.Stdout), assets: assets}
 	dir, err := homeDir()
 	if err != nil {
@@ -320,7 +326,7 @@ func (c command) execute(ctx context.Context, dir, version string) error {
 		if c.action == "init" {
 			return c.installHosts(ctx, dir)
 		}
-		return c.showAgents(filepath.Dir(dir))
+		return c.showAgents(ctx, filepath.Dir(dir))
 	case "logs":
 		return c.showLogs(ctx, dir)
 	case "config":

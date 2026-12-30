@@ -173,11 +173,28 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 		delete(h.grants, key)
 		reuse = false
 	}
+	early := h.early[key]
+	if early != nil {
+		delete(h.early, key)
+		defer early.cancel()
+		if reuse || r.Op != "connect" || !early.prompt.matches(first) {
+			early.cancel()
+			early = nil
+		}
+	}
 	h.mu.Unlock()
 	if ctx.Err() != nil {
 		return Error("INTERRUPTED")
 	}
-	if reuse {
+	var approvedAt time.Time
+	if early != nil {
+		var problem *Result
+		approvedAt, problem = early.wait(ctx)
+		if problem != nil {
+			return problem
+		}
+	}
+	if reuse || early != nil {
 		if !h.verify(ctx) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -212,6 +229,12 @@ func (h *Hub) connect(request context.Context, r Request) *Result {
 		}
 	} else {
 		start := time.Now().Round(0)
+		if !approvedAt.IsZero() {
+			start = approvedAt.Round(0)
+			if !time.Now().Before(start.Add(h.AuthorizationTTL)) {
+				return Error("SESSION_CHANGED")
+			}
+		}
 		g = grant{project: first.Project, instance: first.Instance, SessionInfo: SessionInfo{
 			Agent: r.Agent, Ref: randomID()[:12], Channel: h.channel.Name(), State: "authorized",
 			Lifetime: Lifetime{AuthorizedAt: start, ExpiresAt: start.Add(h.AuthorizationTTL)},
@@ -314,6 +337,7 @@ func (c *connection) stopIdle() {
 func (h *Hub) remove(key, reason string) {
 	if reason != "idle_timeout" && reason != "local_takeover" {
 		delete(h.grants, key)
+		h.dropEarly(key)
 		if cancel := h.prompting[key]; cancel != nil {
 			cancel()
 		}
@@ -336,7 +360,7 @@ func (h *Hub) sessionKey(r Request) (string, *Result) {
 	var key string
 	for name := range h.Agents {
 		candidate := name + "/" + r.Session
-		if _, ok := h.grants[candidate]; !ok && h.prompting[candidate] == nil {
+		if _, ok := h.grants[candidate]; !ok && h.prompting[candidate] == nil && h.early[candidate] == nil {
 			continue
 		}
 		if key != "" {
@@ -350,6 +374,9 @@ func (h *Hub) sessionKey(r Request) (string, *Result) {
 func (h *Hub) disconnect(r Request) *Result {
 	switch {
 	case r.All:
+		for key := range h.early {
+			h.dropEarly(key)
+		}
 		for key := range h.grants {
 			h.remove(key, "disconnected")
 		}
@@ -372,7 +399,7 @@ func (h *Hub) disconnect(r Request) *Result {
 		if problem != nil {
 			return problem
 		}
-		if _, ok := h.grants[key]; !ok && h.prompting[key] == nil {
+		if _, ok := h.grants[key]; !ok && h.prompting[key] == nil && h.early[key] == nil {
 			return Error("UNKNOWN_SESSION")
 		}
 		h.remove(key, "disconnected")

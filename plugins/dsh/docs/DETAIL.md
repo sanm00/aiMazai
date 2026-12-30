@@ -1,4 +1,4 @@
-# mazai
+# Mazai
 
 In a local DeepSeek Harness Desktop session, ask “Review these changes and notify me through Mazai when done.” On first use, check the session and working directory before approving the connection on your Mac.
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { nativeInput } from '../plugins/dsh/index.js'
 import { Session } from '../plugins/dsh/session.js'
 
 const text = value => [{ type: 'text', text: value }]
@@ -158,4 +159,38 @@ test('reject subagents, remote hosts, changed project and replaced active sessio
   ctx.workingDirectory.get = () => '/project'
   ctx.agents.get = () => ({ ...agent })
   await assert.rejects(stream.read())
+})
+
+test('the native event identifies only a local user prompt on the same instance', () => {
+  const { ctx, agent } = fixture()
+  const instances = new WeakMap()
+  const input = message('m', '马仔接管')
+  const event = nativeInput(ctx, instances, agent, input)
+  const session = new Session(ctx, agent.id, instances)
+  assert.equal(event.instance, session.instance)
+  assert.equal(event.digest, session.input(input).Text)
+  assert.equal(event.message, 'm')
+  assert.equal(event.cwd, '/project')
+  assert.equal(nativeInput(ctx, instances, agent, { ...input, source: { kind: 'user-question-reply' } }), undefined)
+  assert.equal(nativeInput(ctx, instances, agent, message('x', 'hello')), undefined)
+  session.shared.remote = { id: 'm' }
+  assert.equal(nativeInput(ctx, instances, agent, input), undefined)
+  agent.session.header.origin = 'subagent'
+  assert.throws(() => nativeInput(ctx, instances, agent, message('sub', '马仔接管')))
+})
+
+test('Desktop reminders do not replace the approved input or mask a local steer', async () => {
+  const { connect, append } = fixture()
+  const stream = connect()
+  const original = structuredClone(await stream.read())
+  for (const kind of ['runtime-context', 'ptc-mode', 'skill-catalog', 'time-context', 'agent-instructions']) {
+    append('user/message', { ...message(kind, 'host metadata'), source: { kind } })
+  }
+  assert.deepEqual(await stream.read(), original)
+  assert.deepEqual(await connect().read(), original)
+  append('user/message', message('steer', '<system-reminder>local edit</system-reminder>'))
+  append('user/message', { ...message('clock', 'time'), source: { kind: 'time-context' } })
+  assert.equal((await stream.read()).Inputs.at(-1).ClientID, 'local:steer')
+  append('user/message', { ...message('new', 'unknown'), source: { kind: 'unrecognized' } })
+  assert.equal((await stream.read()).Inputs.at(-1).ClientID, 'local:new')
 })

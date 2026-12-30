@@ -1,4 +1,6 @@
 interface:
-  display_name: "AI 马仔"
-  short_description: "向本人发送原文并接收引用回复，向同事或群聊单向发送"
+  display_name: "Mazai"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"
+  short_description: "任务完成后通过飞书通知你。引用最新通知回复，继续原会话。"
   default_prompt: "用 $mazai 接通当前会话，任务完成后通过飞书把完整结果原文发给我。"
